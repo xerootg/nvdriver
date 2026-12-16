@@ -9418,7 +9418,6 @@ pub unsafe extern "C" fn nv_rs_p2pmem_plan(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const DmabufPin) {
     unsafe {
-        use nv_rs_core::rmapi::memory::Backing;
         if !valid(node) || pin.is_null() {
             return;
         }
