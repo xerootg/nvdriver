@@ -38,7 +38,6 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pci-p2pdma.h>
-#include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -99,7 +98,6 @@ struct nv_rs_p2pmem_binding {
     struct list_head list;
     struct mutex lock; /* `revoked` against mmap */
     struct dma_buf *dmabuf; /* holds the pins; NULL once dropped */
-    struct pci_dev *pdev; /* referenced; holds a runtime-PM reference while dmabuf is set */
     struct nv_rs_dmabuf_extent *extents;
     struct nv_rs_p2pmem_range *ranges; /* the extents as BAR1 offsets */
     u32 num_extents;
@@ -152,20 +150,8 @@ static void nv_rs_p2pmem_free_binding(struct nv_rs_p2pmem_binding *b)
 {
     kvfree(b->extents);
     kvfree(b->ranges);
-    if (b->pdev)
-        pci_dev_put(b->pdev);
     mutex_destroy(&b->lock);
     kfree(b);
-}
-
-/* Drop what keeps a binding's frames and its GPU up: the dma-buf (the pins) and the runtime-PM
- * reference the bind took. */
-static void nv_rs_p2pmem_drop_dmabuf(struct nv_rs_p2pmem_binding *b, struct dma_buf *dmabuf)
-{
-    if (!dmabuf)
-        return;
-    dma_buf_put(dmabuf);
-    pm_runtime_put(&b->pdev->dev);
 }
 
 static void nv_rs_p2pmem_log_busy(struct nv_rs_p2pmem_binding *b, const char *what)
@@ -201,7 +187,8 @@ static void nv_rs_p2pmem_idle_work_fn(struct work_struct *work)
     dmabuf = b->dmabuf;
     b->dmabuf = NULL;
     mutex_unlock(&nv_rs_p2pmem_lock);
-    nv_rs_p2pmem_drop_dmabuf(b, dmabuf);
+    if (dmabuf)
+        dma_buf_put(dmabuf);
     nv_rs_p2pmem_free_binding(b);
 }
 
@@ -535,11 +522,10 @@ int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pme
     INIT_LIST_HEAD(&b->list);
     mutex_init(&b->lock);
     INIT_DELAYED_WORK(&b->idle_work, nv_rs_p2pmem_idle_work_fn);
-    b->pdev = pci_dev_get(pdev);
-    /* held with the dma-buf: a runtime suspend would stop BAR1 decode under the DMA */
-    err = pm_runtime_resume_and_get(&pdev->dev);
-    if (err)
-        goto out;
+    /* No runtime-PM reference: the GPU never runtime-suspends while nvidia_rs is bound (probe
+     * keeps local_pci_probe's usage count; ga10x_gsp's
+     * runtime_pm_stays_off_while_runtime_suspend_forgets_heap_zero test enforces it). Enabling
+     * RTD3 must make a binding hold one for as long as it holds its dma-buf. */
 
     mutex_lock(&nv_rs_p2pmem_lock);
     err = -ENODEV;
@@ -585,7 +571,7 @@ int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pme
         fput(file);
         b = NULL;
         err = fd;
-        goto out_pm;
+        goto out;
     }
     b->dmabuf = dmabuf;
     b->extents = extents;
@@ -610,8 +596,6 @@ int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pme
 
 out_unlock:
     mutex_unlock(&nv_rs_p2pmem_lock);
-out_pm:
-    pm_runtime_put(&pdev->dev);
 out:
     if (b)
         nv_rs_p2pmem_free_binding(b); /* extents not yet handed over: b->extents is NULL */
@@ -700,7 +684,8 @@ void nv_rs_p2pmem_revoke_pdev(struct pci_dev *pdev, struct nv_rs_p2pmem_removal 
         free_now = b->closed;
         b->detached = true;
         mutex_unlock(&nv_rs_p2pmem_lock);
-        nv_rs_p2pmem_drop_dmabuf(b, dmabuf);
+        if (dmabuf)
+            dma_buf_put(dmabuf);
         if (free_now)
             nv_rs_p2pmem_free_binding(b);
     }

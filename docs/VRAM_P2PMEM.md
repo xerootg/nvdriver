@@ -79,7 +79,6 @@ void unmap_mapping_range(struct address_space *mapping, loff_t const holebegin,
                          loff_t const holelen, int even_cows);
 int arch_io_reserve_memtype_wc(resource_size_t start, resource_size_t size);
 void arch_io_free_memtype_wc(resource_size_t start, resource_size_t size);
-int pm_runtime_resume_and_get(struct device *dev);
 ```
 
 Usage rules:
@@ -144,16 +143,18 @@ Rules:
    are kind 0 and would DMA raw compressed bytes); binds are off for the GPU because its BAR1 WC
    reservation failed (`-ENODEV`); an extent overlaps a poisoned run or another live binding's extents
    (`-EBUSY`); the cap would be exceeded (`-ENOSPC`). The pin decision (pinned, kind, BAR1 coverage) is
-   `nv_rs_core::gpu::p2pmem::pin_ok`, the overlap test `overlaps_any`. A successful bind takes a
-   runtime-PM reference on the GPU (`pm_runtime_resume_and_get`) and holds it as long as the binding holds
-   its dma-buf, so the GPU cannot runtime-suspend (BAR1 decode off) under a DMA.
+   `nv_rs_core::gpu::p2pmem::pin_ok`, the overlap test `overlaps_any`. A binding takes no runtime-PM
+   reference: the GPU never runtime-suspends while nvidia_rs is bound (probe keeps `local_pci_probe`'s
+   usage count, and `runtime_pm_stays_off_while_runtime_suspend_forgets_heap_zero` in `ga10x_gsp.rs`
+   fails the build's tests on any new runtime-PM call). Enabling RTD3 must first make a binding hold a
+   reference for as long as it holds its dma-buf, or BAR1 decode could stop under a DMA.
 2. **Mmap** must be `VM_MAYSHARE`, page aligned, with `vm_pgoff*PAGE_SIZE + len <= size`. It sets
    `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP` and inserts every page up front (no fault handler), so
    `vm_ops->may_split` refuses splits. It returns `-ENODEV` once the binding is revoked.
 3. **Binding release** (last fput, which is after the last munmap, since a vma holds its file) must not
    drop the dma-buf reference while any page of its extents is busy. An async O_DIRECT can still hold GUP
    pins after munmap. Check idleness. If something is busy, re-check from a delayed work item every 100 ms
-   and log every 10 s. Only `dma_buf_put` (and drop the runtime-PM reference) when idle, so the pin outlives
+   and log every 10 s. Only `dma_buf_put` when idle, so the pin outlives
    every DMA into those frames. The runs stay registered. The idle checks run on nvidia_rs's own
    `nvidia_rs_p2pmem` workqueue (created at module init only when the parameter is set), which module
    exit destroys after every GPU is removed: the last check runs module code after its `dma_buf_put` may
@@ -169,7 +170,7 @@ Rules:
    and devres removing `p2pmem/allocate`, a root process could mmap pages of a dying BAR1. That window is
    root-only and only during unbind, and it is the same as stock p2pdma behaviour.
 5. **Suspend/resume and GSP recovery:** binds are refused unless `bar1_mapped` covers the range. Runtime
-   suspend cannot happen while a binding holds its dma-buf (rule 1). Mappings are not revoked over
+   suspend never happens under nvidia_rs (rule 1). Mappings are not revoked over
    system suspend, because BAR1 identity is rebuilt identically by `boot_rm`; I/O in flight across a
    system suspend, or issued during GSP recovery, is unsupported and its data undefined.
 6. **Coherence:** the guarantee covers only completion-then-launch. The NVMe write is complete when the
@@ -295,7 +296,8 @@ vram_p2pmem_nvme_test --dev /dev/nvmeXnYpZ [--dev2 /dev/nvmeAnBpC] --offset BYTE
 - PAT: there must be no "conflicting memory types" message, and `pat_memtype_list` must show WC for the
   whole-BAR1 reservation and the runs. Check also that an uncached vidmem CPU mapping (CUDA, `caching !=
   2`) still works and comes out WC, and that a scattered vidmem mapping across a run edge maps.
-- Runtime PM: `power/runtime_status` of the GPU stays `active` while a binding is open.
+- Runtime PM: `power/runtime_status` of the GPU stays `active` while a binding is open (it always should:
+  runtime PM is never allowed under nvidia_rs).
 - Kernels after the ZONE_DEVICE refcount rework (about 6.15): the run sets the at-rest count itself;
   confirm on such a kernel that a bind, an O_DIRECT read and a removal leave no `VM_BUG`/`WARN` and the
   pool intact.
