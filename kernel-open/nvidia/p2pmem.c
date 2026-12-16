@@ -36,6 +36,7 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include "dmabuf_p2p.h"
+#include "nv_rs_wq.h"
 #include "p2pmem.h"
 #include "pci_adapter.h"
 #include "vma_compat.h"
@@ -160,7 +161,8 @@ static void nv_rs_p2pmem_idle_work_fn(struct work_struct *work)
     if (!nv_rs_p2pmem_idle(b)) {
         nv_rs_p2pmem_log_busy(b, "release");
         mutex_unlock(&nv_rs_p2pmem_lock);
-        schedule_delayed_work(&b->idle_work, msecs_to_jiffies(NV_RS_P2PMEM_POLL_MS));
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &b->idle_work,
+                           msecs_to_jiffies(NV_RS_P2PMEM_POLL_MS));
         return;
     }
     list_del_init(&b->list);
@@ -188,7 +190,7 @@ static int nv_rs_p2pmem_release(struct inode *inode, struct file *file)
     if (wait_idle) {
         b->busy_since = jiffies;
         b->last_log = jiffies;
-        schedule_delayed_work(&b->idle_work, 0);
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &b->idle_work, 0);
     }
     mutex_unlock(&nv_rs_p2pmem_lock);
     if (free_now)
