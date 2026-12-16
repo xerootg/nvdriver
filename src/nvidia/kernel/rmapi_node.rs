@@ -9321,11 +9321,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
     }
 }
 
-/// Whether the memory behind a dma-buf pin may be bound as PCI P2PDMA pages
-/// (`NV_RS_UVM_P2PMEM_BIND`, `docs/VRAM_P2PMEM.md`): the pin is still held, its PTE kind is not
-/// compressible (the BAR1 identity PTEs are kind 0, so a peer would DMA raw compressed bytes),
-/// and BAR1 maps VRAM 1:1 up to `bar1_end`, the end of the dma-buf's highest extent as a BAR1
-/// offset. Returns `0` or a negative errno (`-EINVAL`, `-ENODEV`).
+/// [`nv_rs_core::gpu::p2pmem::pin_ok`] for one dma-buf pin (`NV_RS_UVM_P2PMEM_BIND`,
+/// `docs/VRAM_P2PMEM.md`): the backing the export pin table holds for it, and whether BAR1 maps
+/// VRAM 1:1 up to `bar1_end`, the end of the dma-buf's highest extent as a BAR1 offset. Returns
+/// `0` or a negative errno (`-EINVAL`, `-ENODEV`).
 ///
 /// # Safety
 /// `node` was initialized; the caller holds `nv_rs_rmapi_lock`; `pin` is readable.
@@ -9335,25 +9334,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_pin_p2pmem_ok(
     pin: *const DmabufPin,
     bar1_end: u64,
 ) -> i32 {
-    const ENODEV: i32 = -19;
     unsafe {
-        use nv_rs_core::rmapi::memory::{is_turing_compressible_kind, Backing};
         if !valid(node) || pin.is_null() {
             return EINVAL;
         }
         let p = &*pin;
-        let Some(Backing::Video { pte_kind, .. }) =
-            (&*node).classes.memory.export_pin_backing(p.gpu, p.backing())
-        else {
-            return EINVAL;
-        };
-        if is_turing_compressible_kind(pte_kind) {
-            return EINVAL;
+        let pinned = (&*node)
+            .classes
+            .memory
+            .export_pin_backing(p.gpu, p.backing());
+        let bar1_maps = dmabuf_bar1_offset(p.gpu, 0, bar1_end).is_ok();
+        match nv_rs_core::gpu::p2pmem::pin_ok(pinned, bar1_maps) {
+            Ok(()) => 0,
+            Err(e) => e.errno(),
         }
-        if dmabuf_bar1_offset(p.gpu, 0, bar1_end).is_err() {
-            return ENODEV;
-        }
-        0
     }
 }
 
@@ -9378,18 +9372,14 @@ pub unsafe extern "C" fn nv_rs_p2pmem_plan(
     out_added: *mut u64,
 ) -> i32 {
     use nv_rs_core::gpu::p2pmem::{plan, Range};
-    unsafe fn view<'a>(p: *const Range, n: u32) -> Option<&'a [Range]> {
-        match (p.is_null(), n) {
-            (_, 0) => Some(&[]),
-            (true, _) => None,
-            (false, n) => Some(unsafe { slice::from_raw_parts(p, n as usize) }),
-        }
-    }
     unsafe {
         if out_count.is_null() || out_added.is_null() || (out.is_null() && max_out != 0) {
             return EINVAL;
         }
-        let (Some(runs), Some(extents)) = (view(runs, num_runs), view(extents, num_extents))
+        let (Some(runs), Some(extents)) = (
+            p2pmem_ranges(runs, num_runs),
+            p2pmem_ranges(extents, num_extents),
+        )
         else {
             return EINVAL;
         };
@@ -9406,6 +9396,42 @@ pub unsafe extern "C" fn nv_rs_p2pmem_plan(
             }
             Err(e) => e.errno(),
         }
+    }
+}
+
+/// [`nv_rs_core::gpu::p2pmem::overlaps_any`] for `kernel-open/nvidia/p2pmem.c`: whether a new
+/// binding's BAR1 ranges overlap a live binding's. Returns `1`, `0`, or `-EINVAL` on a null
+/// array with a non-zero count.
+///
+/// # Safety
+/// `a` and `b` are readable for their counts (either may be null when its count is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_p2pmem_overlaps(
+    a: *const nv_rs_core::gpu::p2pmem::Range,
+    num_a: u32,
+    b: *const nv_rs_core::gpu::p2pmem::Range,
+    num_b: u32,
+) -> i32 {
+    unsafe {
+        let (Some(a), Some(b)) = (p2pmem_ranges(a, num_a), p2pmem_ranges(b, num_b)) else {
+            return EINVAL;
+        };
+        i32::from(nv_rs_core::gpu::p2pmem::overlaps_any(a, b))
+    }
+}
+
+/// `n` ranges at `p` as a slice; `None` for a null `p` with `n != 0`.
+///
+/// # Safety
+/// `p` is readable for `n` ranges when non-null.
+unsafe fn p2pmem_ranges<'a>(
+    p: *const nv_rs_core::gpu::p2pmem::Range,
+    n: u32,
+) -> Option<&'a [nv_rs_core::gpu::p2pmem::Range]> {
+    match (p.is_null(), n) {
+        (_, 0) => Some(&[]),
+        (true, _) => None,
+        (false, n) => Some(unsafe { slice::from_raw_parts(p, n as usize) }),
     }
 }
 

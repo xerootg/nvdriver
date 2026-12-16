@@ -155,3 +155,58 @@ fn errno_values() {
     assert_eq!(PlanError::Cap.errno(), -28);
     assert_eq!(PlanError::TooMany.errno(), -28);
 }
+
+fn video(pte_kind: u8) -> Backing {
+    Backing::Video {
+        offset: 0,
+        bytes: M2,
+        page: 0,
+        pte_kind,
+        scatter_id: 0,
+    }
+}
+
+#[test]
+fn pin_of_a_plain_kind_is_bound() {
+    assert_eq!(pin_ok(Some(video(0x00)), true), Ok(()));
+    assert_eq!(pin_ok(Some(video(0x06)), true), Ok(()));
+}
+
+#[test]
+fn pin_of_a_compressible_kind_is_refused() {
+    for kind in 0x08..=0x0e {
+        assert_eq!(pin_ok(Some(video(kind)), true), Err(PinError::Compressible));
+    }
+    assert_eq!(PinError::Compressible.errno(), -22);
+}
+
+#[test]
+fn pin_that_is_gone_is_refused() {
+    assert_eq!(pin_ok(None, true), Err(PinError::NotPinned));
+    assert_eq!(PinError::NotPinned.errno(), -22);
+}
+
+#[test]
+fn pin_beyond_the_bar1_identity_is_refused() {
+    assert_eq!(pin_ok(Some(video(0x00)), false), Err(PinError::NotMapped));
+    assert_eq!(PinError::NotMapped.errno(), -19);
+}
+
+#[test]
+fn compressible_kind_is_refused_before_the_bar1_check() {
+    assert_eq!(
+        pin_ok(Some(video(0x09)), false),
+        Err(PinError::Compressible)
+    );
+}
+
+#[test]
+fn overlapping_bindings_are_found() {
+    let live = [run(0, 2 * M2), run(8 * M2, M2)];
+    assert!(overlaps_any(&[run(M2, M2)], &live));
+    assert!(overlaps_any(&[run(4 * M2, 5 * M2)], &live));
+    assert!(!overlaps_any(&[run(2 * M2, 6 * M2)], &live));
+    assert!(!overlaps_any(&[run(9 * M2, M2)], &live));
+    assert!(!overlaps_any(&[], &live));
+    assert!(!overlaps_any(&[run(0, M2)], &[]));
+}

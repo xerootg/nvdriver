@@ -5,7 +5,10 @@
 //! cannot remove one before the driver unbinds, so runs only grow and a later bind reuses them.
 //! [`plan`] works out which parts of a dma-buf's extents (BAR1 offsets, which on GSP-RM GPUs are
 //! FB offsets: BAR1 maps VRAM 1:1) no run covers yet, as the new runs to register, within the
-//! per-GPU cap.
+//! per-GPU cap. [`pin_ok`] decides whether a dma-buf pin's memory may be bound at all, and
+//! [`overlaps_any`] refuses a bind over frames another live binding already maps.
+
+use crate::rmapi::memory::{is_turing_compressible_kind, Backing};
 
 /// Alignment and size granule of every run and extent: the x86-64 `SPARSEMEM_VMEMMAP`
 /// subsection `memremap_pages()` needs.
@@ -165,6 +168,49 @@ pub fn plan(
         }
     }
     Ok(Plan { count, added })
+}
+
+/// Why the memory behind a dma-buf pin may not be bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinError {
+    /// No export pin holds the backing (or it is not video memory).
+    NotPinned,
+    /// The pinned backing has a compressible PTE kind: the BAR1 identity PTEs are kind 0, so a
+    /// peer would DMA raw compressed bytes.
+    Compressible,
+    /// BAR1 does not map the range 1:1.
+    NotMapped,
+}
+
+impl PinError {
+    /// The `-errno` the bind ioctl returns.
+    pub const fn errno(self) -> i32 {
+        match self {
+            Self::NotPinned | Self::Compressible => -22, // -EINVAL
+            Self::NotMapped => -19,                      // -ENODEV
+        }
+    }
+}
+
+/// Whether one dma-buf pin may be bound as P2PDMA pages. `pinned` is the backing the export pin
+/// table recorded for it (`None` once the pin is gone), and `bar1_maps` whether BAR1 maps VRAM
+/// 1:1 up to the end of the dma-buf's highest extent.
+pub const fn pin_ok(pinned: Option<Backing>, bar1_maps: bool) -> Result<(), PinError> {
+    let Some(Backing::Video { pte_kind, .. }) = pinned else {
+        return Err(PinError::NotPinned);
+    };
+    if is_turing_compressible_kind(pte_kind) {
+        return Err(PinError::Compressible);
+    }
+    if !bar1_maps {
+        return Err(PinError::NotMapped);
+    }
+    Ok(())
+}
+
+/// Whether any range of `a` overlaps any range of `b` (a wrapping range overlaps nothing).
+pub fn overlaps_any(a: &[Range], b: &[Range]) -> bool {
+    a.iter().any(|x| b.iter().any(|y| x.overlaps(y)))
 }
 
 #[cfg(test)]
