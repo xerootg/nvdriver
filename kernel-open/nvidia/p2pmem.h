@@ -15,8 +15,8 @@ struct pci_dev;
  * Returns 0, or -errno: EOPNOTSUPP (off, or the kernel has no PCI P2PDMA), EPERM (needs
  * CAP_SYS_ADMIN), EBADF, EINVAL (not an nvidia_rs dma-buf with pins, not fully filled, an extent
  * not 2 MiB aligned, a compressible PTE kind, flags or reserved set), ENODEV (GPU going away or
- * BAR1 does not map the range 1:1), ENOSPC (cap reached), EBUSY (a P2PDMA range of the dma-buf
- * was taken by another holder). */
+ * BAR1 does not map the range 1:1, or binds are off for this GPU), ENOSPC (cap reached), EBUSY (a
+ * P2PDMA range of the dma-buf is poisoned, or another live binding maps some of its frames). */
 #define NV_RS_UVM_P2PMEM_BIND 0x4e520002u
 struct nv_rs_uvm_p2pmem_bind_params {
     s32 dmabuf_fd;        /* IN: an nvidia_rs dma-buf */
@@ -58,10 +58,21 @@ struct nv_rs_p2pmem_removal {
     struct pci_dev *pdev;
 };
 
+/* Module init (before the UVM node) and exit (after every GPU is removed): the queue of idle
+ * checks of released bindings, created only when p2pmem_max_mb > 0. */
+int nv_rs_p2pmem_init(void);
+void nv_rs_p2pmem_exit(void);
+
+/* GPU probe, before any CPU mapping of BAR1: when p2pmem_max_mb > 0, reserve all of BAR1 as
+ * write-combining for the GPU's lifetime (so P2PDMA runs and every later BAR1 mapping share one
+ * memory type) and accept binds over it. Failure only leaves binds off for this GPU. */
+void nv_rs_p2pmem_add_pdev(struct pci_dev *pdev);
+
 /* GPU removal, before nv_rs_dmabuf_revoke_pdev() and before BAR1 goes: refuse new binds, zap
  * every binding's user mappings, wait until no page of a run is in use (in-flight O_DIRECT holds
  * GUP pins after munmap), drop the bindings' dma-buf references and give the runs back to the
- * P2PDMA pool so devres can unmap them at unbind. Sleeps; call without nv_rs_rmapi_lock. */
+ * P2PDMA pool so devres can unmap them at unbind, and drop the BAR1 WC reservation. Sleeps; call
+ * without nv_rs_rmapi_lock. */
 void nv_rs_p2pmem_revoke_pdev(struct pci_dev *pdev, struct nv_rs_p2pmem_removal *removal);
 void nv_rs_p2pmem_removal_done(struct nv_rs_p2pmem_removal *removal);
 

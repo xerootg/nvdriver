@@ -12,10 +12,16 @@
  * of it is in use. Linux 6.8 cannot remove a P2PDMA range before unbind, so the ranges ("runs")
  * stay registered and later binds reuse them, up to the cap.
  *
- * Page references: a P2PDMA page owned by a run rests at refcount 1. A mapping adds one per PTE
- * (vm_insert_page, never balanced by a put here, unlike p2pmem_alloc_mmap()), O_DIRECT adds
- * GUP_PIN_COUNTING_BIAS per pin; neither can bring it to 0, so the page never goes back to the
- * pool behind the run's back. A page is idle at exactly 1.
+ * Page references: a P2PDMA page owned by a run rests at refcount 1, which the run sets itself
+ * when the pool hands its pages out at 0 (kernels after the ZONE_DEVICE refcount rework; 6.8
+ * hands them out at 1). A mapping adds one per PTE (vm_insert_page, never balanced by a put here,
+ * unlike p2pmem_alloc_mmap()), O_DIRECT adds GUP_PIN_COUNTING_BIAS per pin; neither can bring it
+ * to 0, so the page never goes back to the pool behind the run's back. A page is idle at exactly
+ * 1. Only one live binding may map a frame, so a busy page is always the binding's own.
+ *
+ * Memory type: while p2pmem_max_mb > 0, every GPU holds a WC memtype reservation over its whole
+ * BAR1 from probe to removal, so every run (memremap_pages() reserves non-strictly) and every later
+ * CPU mapping of BAR1 resolves to WC, and no mapping straddles two memory types.
  */
 #include <linux/anon_inodes.h>
 #include <linux/capability.h>
@@ -32,11 +38,11 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pci-p2pdma.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include "dmabuf_p2p.h"
-#include "nv_rs_wq.h"
 #include "p2pmem.h"
 #include "pci_adapter.h"
 #include "vma_compat.h"
@@ -61,10 +67,18 @@ extern int nv_rs_p2pmem_plan(const struct nv_rs_p2pmem_range *runs, u32 num_runs
                              const struct nv_rs_p2pmem_range *extents, u32 num_extents,
                              u64 registered, u64 cap, struct nv_rs_p2pmem_range *out,
                              u32 max_out, u32 *out_count, u64 *out_added);
+/* nv_rs_core::gpu::p2pmem::overlaps_any */
+extern int nv_rs_p2pmem_overlaps(const struct nv_rs_p2pmem_range *a, u32 num_a,
+                                 const struct nv_rs_p2pmem_range *b, u32 num_b);
 
 struct nv_rs_p2pmem_gpu {
     struct list_head list; /* nv_rs_p2pmem_gpus */
     struct pci_dev *pdev;  /* referenced */
+    /* the WC memtype reservation over all of BAR1, held from nv_rs_p2pmem_add_pdev() on */
+    resource_size_t wc_base, wc_size;
+    /* the pool hands pages out at refcount 0, so each run set its pages to 1 (and gives them
+     * back at 0); decided by the first run */
+    bool rest_zero;
     /* [NV_RS_P2PMEM_MAX_RUNS] each: the registered runs as BAR1 offsets, their whole-run pool
      * allocation (NULL when poisoned), and for a poisoned run the dma-buf that keeps the frames
      * under it out of CUDA's hands until the GPU goes */
@@ -76,12 +90,18 @@ struct nv_rs_p2pmem_gpu {
     struct list_head bindings;
 };
 
+/* Idle checks of released bindings. Its own queue so module exit can flush the last one, which
+ * runs in this module after dropping the dma-buf (and with it the module reference). */
+static struct workqueue_struct *nv_rs_p2pmem_wq;
+
 struct nv_rs_p2pmem_binding {
     /* on its GPU's bindings, or on a removal's list; empty once detached */
     struct list_head list;
     struct mutex lock; /* `revoked` against mmap */
     struct dma_buf *dmabuf; /* holds the pins; NULL once dropped */
+    struct pci_dev *pdev; /* referenced; holds a runtime-PM reference while dmabuf is set */
     struct nv_rs_dmabuf_extent *extents;
+    struct nv_rs_p2pmem_range *ranges; /* the extents as BAR1 offsets */
     u32 num_extents;
     u64 size;
     struct address_space *mapping; /* the binding file's own; valid while !closed */
@@ -131,8 +151,21 @@ static bool nv_rs_p2pmem_idle(const struct nv_rs_p2pmem_binding *b)
 static void nv_rs_p2pmem_free_binding(struct nv_rs_p2pmem_binding *b)
 {
     kvfree(b->extents);
+    kvfree(b->ranges);
+    if (b->pdev)
+        pci_dev_put(b->pdev);
     mutex_destroy(&b->lock);
     kfree(b);
+}
+
+/* Drop what keeps a binding's frames and its GPU up: the dma-buf (the pins) and the runtime-PM
+ * reference the bind took. */
+static void nv_rs_p2pmem_drop_dmabuf(struct nv_rs_p2pmem_binding *b, struct dma_buf *dmabuf)
+{
+    if (!dmabuf)
+        return;
+    dma_buf_put(dmabuf);
+    pm_runtime_put(&b->pdev->dev);
 }
 
 static void nv_rs_p2pmem_log_busy(struct nv_rs_p2pmem_binding *b, const char *what)
@@ -161,16 +194,14 @@ static void nv_rs_p2pmem_idle_work_fn(struct work_struct *work)
     if (!nv_rs_p2pmem_idle(b)) {
         nv_rs_p2pmem_log_busy(b, "release");
         mutex_unlock(&nv_rs_p2pmem_lock);
-        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &b->idle_work,
-                           msecs_to_jiffies(NV_RS_P2PMEM_POLL_MS));
+        queue_delayed_work(nv_rs_p2pmem_wq, &b->idle_work, msecs_to_jiffies(NV_RS_P2PMEM_POLL_MS));
         return;
     }
     list_del_init(&b->list);
     dmabuf = b->dmabuf;
     b->dmabuf = NULL;
     mutex_unlock(&nv_rs_p2pmem_lock);
-    if (dmabuf)
-        dma_buf_put(dmabuf);
+    nv_rs_p2pmem_drop_dmabuf(b, dmabuf);
     nv_rs_p2pmem_free_binding(b);
 }
 
@@ -190,7 +221,7 @@ static int nv_rs_p2pmem_release(struct inode *inode, struct file *file)
     if (wait_idle) {
         b->busy_since = jiffies;
         b->last_log = jiffies;
-        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &b->idle_work, 0);
+        queue_delayed_work(nv_rs_p2pmem_wq, &b->idle_work, 0);
     }
     mutex_unlock(&nv_rs_p2pmem_lock);
     if (free_now)
@@ -301,42 +332,120 @@ static void nv_rs_p2pmem_gpu_free(struct nv_rs_p2pmem_gpu *g)
     kfree(g);
 }
 
-static struct nv_rs_p2pmem_gpu *nv_rs_p2pmem_gpu_get_locked(struct pci_dev *pdev)
+void nv_rs_p2pmem_add_pdev(struct pci_dev *pdev)
 {
-    struct nv_rs_p2pmem_gpu *g = nv_rs_p2pmem_gpu_find_locked(pdev);
+    int bar = nv_rs_pci_bar_index(pdev, 1);
+    struct nv_rs_p2pmem_gpu *g;
+    int err;
 
-    if (g)
-        return g;
+    if (!p2pmem_max_mb || !nv_rs_p2pmem_wq)
+        return;
+    if (!(pci_resource_flags(pdev, bar) & IORESOURCE_MEM) || !pci_resource_len(pdev, bar))
+        return;
     g = kzalloc(sizeof(*g), GFP_KERNEL);
     if (!g)
-        return NULL;
+        goto fail;
     g->runs = kvcalloc(NV_RS_P2PMEM_MAX_RUNS, sizeof(*g->runs), GFP_KERNEL);
     g->virt = kvcalloc(NV_RS_P2PMEM_MAX_RUNS, sizeof(*g->virt), GFP_KERNEL);
     g->held = kvcalloc(NV_RS_P2PMEM_MAX_RUNS, sizeof(*g->held), GFP_KERNEL);
-    if (!g->runs || !g->virt || !g->held) {
-        kvfree(g->runs);
-        kvfree(g->virt);
-        kvfree(g->held);
-        kfree(g);
-        return NULL;
+    if (!g->runs || !g->virt || !g->held)
+        goto fail_free;
+    /* Before any CPU mapping of BAR1 exists: a later reservation that overlaps it (user mmaps,
+     * ioremaps, memremap_pages() of a run) inherits WC instead of mixing types. */
+    g->wc_base = pci_resource_start(pdev, bar);
+    g->wc_size = pci_resource_len(pdev, bar);
+    err = arch_io_reserve_memtype_wc(g->wc_base, g->wc_size);
+    if (err) {
+        pci_warn(pdev, "nvidia_rs: p2pmem off for this GPU: BAR1 cannot be reserved write-combining (%d)\n",
+                 err);
+        goto fail_free;
     }
     g->pdev = pci_dev_get(pdev);
     INIT_LIST_HEAD(&g->bindings);
+    mutex_lock(&nv_rs_p2pmem_lock);
+    if (nv_rs_p2pmem_gpu_find_locked(pdev)) {
+        mutex_unlock(&nv_rs_p2pmem_lock);
+        arch_io_free_memtype_wc(g->wc_base, g->wc_size);
+        nv_rs_p2pmem_gpu_free(g);
+        return;
+    }
     list_add_tail(&g->list, &nv_rs_p2pmem_gpus);
-    return g;
+    mutex_unlock(&nv_rs_p2pmem_lock);
+    pci_info(pdev, "nvidia_rs: p2pmem: up to %u MiB of VRAM may be bound; CPU mappings of BAR1 are write-combining\n",
+             p2pmem_max_mb);
+    return;
+
+fail_free:
+    kvfree(g->runs);
+    kvfree(g->virt);
+    kvfree(g->held);
+    kfree(g);
+fail:
+    pci_warn(pdev, "nvidia_rs: p2pmem off for this GPU\n");
+}
+
+static struct page *nv_rs_p2pmem_run_page(struct pci_dev *pdev, const struct nv_rs_p2pmem_range *r,
+                                          u64 pos)
+{
+    resource_size_t start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+
+    return pfn_to_page(PHYS_PFN(start + (resource_size_t)(r->offset + pos)));
+}
+
+/* Put a freshly allocated run's pages at rest (refcount 1, see the header comment). 6.8 hands
+ * P2PDMA pages out at 1; kernels after the ZONE_DEVICE refcount rework hand them out at 0 and
+ * p2pmem_alloc_mmap() sets 1, as this does. Every page of every run must agree; -EIO otherwise. */
+static int nv_rs_p2pmem_rest_pages_locked(struct nv_rs_p2pmem_gpu *g,
+                                          const struct nv_rs_p2pmem_range *r)
+{
+    int want = -1;
+    u64 pos;
+
+    lockdep_assert_held(&nv_rs_p2pmem_lock);
+    if (g->num_runs > 1)
+        want = g->rest_zero ? 0 : 1;
+    for (pos = 0; pos < r->len; pos += PAGE_SIZE) {
+        int count = page_ref_count(nv_rs_p2pmem_run_page(g->pdev, r, pos));
+
+        if (want < 0 && (count == 0 || count == 1))
+            want = count;
+        if (count != want) {
+            pci_warn(g->pdev, "nvidia_rs: p2pmem: BAR1 offset 0x%llx came from the P2PDMA pool at refcount %d, expected %d\n",
+                     r->offset + pos, count, want);
+            return -EIO;
+        }
+        if ((pos & (NV_RS_P2PMEM_GRANULE - 1)) == 0)
+            cond_resched();
+    }
+    g->rest_zero = want == 0;
+    if (g->rest_zero) {
+        for (pos = 0; pos < r->len; pos += PAGE_SIZE)
+            set_page_count(nv_rs_p2pmem_run_page(g->pdev, r, pos), 1);
+    }
+    return 0;
+}
+
+/* Back to the pool's own resting state, before a run's pages are freed into it. The pages are
+ * idle (refcount 1). */
+static void nv_rs_p2pmem_unrest_pages(struct nv_rs_p2pmem_gpu *g, const struct nv_rs_p2pmem_range *r)
+{
+    u64 pos;
+
+    if (!g->rest_zero)
+        return;
+    for (pos = 0; pos < r->len; pos += PAGE_SIZE)
+        set_page_count(nv_rs_p2pmem_run_page(g->pdev, r, pos), 0);
 }
 
 /* Register one new run and take it whole out of the pool. Returns 0; -EBUSY when the pool did
- * not give back exactly the new run (another holder raced through p2pmem/allocate): the run is
- * then poisoned and `dmabuf` (one more reference) keeps its frames; another -errno when nothing
- * was registered. */
+ * not give back exactly the new run (another holder raced through p2pmem/allocate) or its pages
+ * were not at a known refcount: the run is then poisoned and `dmabuf` (one more reference) keeps
+ * its frames; another -errno when nothing was registered. */
 static int nv_rs_p2pmem_add_run_locked(struct nv_rs_p2pmem_gpu *g, struct dma_buf *dmabuf,
                                        const struct nv_rs_p2pmem_range *r)
 {
     struct pci_dev *pdev = g->pdev;
     int bar = nv_rs_pci_bar_index(pdev, 1);
-    resource_size_t start = pci_resource_start(pdev, bar) + (resource_size_t)r->offset;
-    void __iomem *wc;
     void *virt;
     u32 slot = g->num_runs;
     int err;
@@ -344,14 +453,9 @@ static int nv_rs_p2pmem_add_run_locked(struct nv_rs_p2pmem_gpu *g, struct dma_bu
     lockdep_assert_held(&nv_rs_p2pmem_lock);
     if (slot >= NV_RS_P2PMEM_MAX_RUNS)
         return -ENOSPC;
-    /* memremap_pages() reserves the range's memtype non-strictly: holding a WC mapping across
-     * the add makes the pages inherit WC instead of UC-, so nvidia_rs's later WC mappings of
-     * these frames keep their type. The pgmap keeps its own memtype entry after this unmap. */
-    wc = ioremap_wc(start, (unsigned long)r->len);
-    if (!wc)
-        return -ENOMEM;
+    /* memremap_pages() reserves the range's memtype non-strictly: it inherits the GPU's BAR1 WC
+     * reservation (nv_rs_p2pmem_add_pdev()). */
     err = pci_p2pdma_add_resource(pdev, bar, (size_t)r->len, r->offset);
-    iounmap(wc);
     if (err)
         return err;
 
@@ -362,14 +466,19 @@ static int nv_rs_p2pmem_add_run_locked(struct nv_rs_p2pmem_gpu *g, struct dma_bu
     virt = pci_alloc_p2pmem(pdev, (size_t)r->len);
     if (virt && pci_p2pmem_virt_to_bus(pdev, virt) == pci_bus_address(pdev, bar) + r->offset) {
         g->virt[slot] = virt;
-        return 0;
+        if (!nv_rs_p2pmem_rest_pages_locked(g, r))
+            return 0;
+        /* pages in an unknown state: keep them allocated (freed at removal), never map them */
+    } else {
+        if (virt)
+            pci_free_p2pmem(pdev, virt, (size_t)r->len);
+        pci_warn(pdev, "nvidia_rs: p2pmem: BAR1 offset 0x%llx (+0x%llx) was taken from the P2PDMA pool by another holder\n",
+                 r->offset, r->len);
     }
-    if (virt)
-        pci_free_p2pmem(pdev, virt, (size_t)r->len);
     g->runs[slot].flags |= NV_RS_P2PMEM_RUN_POISONED;
     get_dma_buf(dmabuf);
     g->held[slot] = dmabuf;
-    pci_warn(pdev, "nvidia_rs: p2pmem: BAR1 offset 0x%llx (+0x%llx) was taken from the P2PDMA pool by another holder; its VRAM stays held until the GPU is removed\n",
+    pci_warn(pdev, "nvidia_rs: p2pmem: BAR1 offset 0x%llx (+0x%llx) is poisoned; its VRAM stays held until the GPU is removed\n",
              r->offset, r->len);
     return -EBUSY;
 }
@@ -379,7 +488,7 @@ int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pme
     struct nv_rs_p2pmem_range *ranges = NULL, *plan = NULL;
     struct nv_rs_dmabuf_extent *extents = NULL;
     struct nv_rs_dmabuf_pin *pins = NULL;
-    struct nv_rs_p2pmem_binding *b = NULL;
+    struct nv_rs_p2pmem_binding *b = NULL, *other;
     struct nv_rs_p2pmem_gpu *g;
     struct pci_dev *pdev = NULL;
     struct dma_buf *dmabuf;
@@ -426,15 +535,28 @@ int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pme
     INIT_LIST_HEAD(&b->list);
     mutex_init(&b->lock);
     INIT_DELAYED_WORK(&b->idle_work, nv_rs_p2pmem_idle_work_fn);
+    b->pdev = pci_dev_get(pdev);
+    /* held with the dma-buf: a runtime suspend would stop BAR1 decode under the DMA */
+    err = pm_runtime_resume_and_get(&pdev->dev);
+    if (err)
+        goto out;
 
     mutex_lock(&nv_rs_p2pmem_lock);
     err = -ENODEV;
     if (nv_rs_p2pmem_removing_locked(pdev) || !pci_device_is_present(pdev))
         goto out_unlock;
-    err = -ENOMEM;
-    g = nv_rs_p2pmem_gpu_get_locked(pdev);
+    g = nv_rs_p2pmem_gpu_find_locked(pdev);
     if (!g)
         goto out_unlock;
+    /* one live binding per frame: the idle test counts every other user of a page as busy */
+    list_for_each_entry(other, &g->bindings, list) {
+        err = nv_rs_p2pmem_overlaps(ranges, num_extents, other->ranges, other->num_extents);
+        if (err) {
+            err = err < 0 ? err : -EBUSY;
+            goto out_unlock;
+        }
+    }
+    err = -ENOMEM;
     plan = kvcalloc(NV_RS_P2PMEM_MAX_RUNS - g->num_runs + 1, sizeof(*plan), GFP_KERNEL);
     if (!plan)
         goto out_unlock;
@@ -463,10 +585,11 @@ int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pme
         fput(file);
         b = NULL;
         err = fd;
-        goto out;
+        goto out_pm;
     }
     b->dmabuf = dmabuf;
     b->extents = extents;
+    b->ranges = ranges;
     b->num_extents = num_extents;
     b->size = size;
     b->mapping = file->f_mapping;
@@ -480,7 +603,6 @@ int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pme
              num_extents, size, ranges[0].offset, added ? "added" : "reused", added,
              p->registered_bytes);
     kvfree(plan);
-    kvfree(ranges);
     kvfree(pins);
     pending->file = file;
     pending->fd = fd;
@@ -488,6 +610,8 @@ int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pme
 
 out_unlock:
     mutex_unlock(&nv_rs_p2pmem_lock);
+out_pm:
+    pm_runtime_put(&pdev->dev);
 out:
     if (b)
         nv_rs_p2pmem_free_binding(b); /* extents not yet handed over: b->extents is NULL */
@@ -576,8 +700,7 @@ void nv_rs_p2pmem_revoke_pdev(struct pci_dev *pdev, struct nv_rs_p2pmem_removal 
         free_now = b->closed;
         b->detached = true;
         mutex_unlock(&nv_rs_p2pmem_lock);
-        if (dmabuf)
-            dma_buf_put(dmabuf);
+        nv_rs_p2pmem_drop_dmabuf(b, dmabuf);
         if (free_now)
             nv_rs_p2pmem_free_binding(b);
     }
@@ -586,11 +709,17 @@ void nv_rs_p2pmem_revoke_pdev(struct pci_dev *pdev, struct nv_rs_p2pmem_removal 
      * references the allocations hold). Known window, as with stock p2pdma: until devres removes
      * p2pmem/allocate at unbind, root could map these pages of a dying BAR1. */
     for (i = 0; i < g->num_runs; i++) {
-        if (g->virt[i])
+        if (g->virt[i]) {
+            /* a poisoned run's pages may be in any state: free them as they are */
+            if (!(g->runs[i].flags & NV_RS_P2PMEM_RUN_POISONED))
+                nv_rs_p2pmem_unrest_pages(g, &g->runs[i]);
             pci_free_p2pmem(pdev, g->virt[i], (size_t)g->runs[i].len);
+        }
         if (g->held[i])
             dma_buf_put(g->held[i]);
     }
+    /* the runs' pgmaps keep their own WC entries until devres unmaps them */
+    arch_io_free_memtype_wc(g->wc_base, g->wc_size);
     nv_rs_p2pmem_gpu_free(g);
 }
 
@@ -601,7 +730,38 @@ void nv_rs_p2pmem_removal_done(struct nv_rs_p2pmem_removal *removal)
     mutex_unlock(&nv_rs_p2pmem_lock);
 }
 
+int nv_rs_p2pmem_init(void)
+{
+    if (!p2pmem_max_mb)
+        return 0;
+    nv_rs_p2pmem_wq = alloc_workqueue("nvidia_rs_p2pmem", WQ_UNBOUND, 0);
+    return nv_rs_p2pmem_wq ? 0 : -ENOMEM;
+}
+
+void nv_rs_p2pmem_exit(void)
+{
+    if (!nv_rs_p2pmem_wq)
+        return;
+    /* every GPU is gone, so only idle checks that already dropped their dma-buf can be left */
+    destroy_workqueue(nv_rs_p2pmem_wq);
+    nv_rs_p2pmem_wq = NULL;
+}
+
 #else /* !(NV_RS_HAVE_P2PMEM_BIND && CONFIG_PCI_P2PDMA) */
+
+int nv_rs_p2pmem_init(void)
+{
+    return 0;
+}
+
+void nv_rs_p2pmem_exit(void)
+{
+}
+
+void nv_rs_p2pmem_add_pdev(struct pci_dev *pdev)
+{
+    (void)pdev;
+}
 
 int nv_rs_p2pmem_bind(struct nv_rs_uvm_p2pmem_bind_params *p, struct nv_rs_p2pmem_pending *pending)
 {

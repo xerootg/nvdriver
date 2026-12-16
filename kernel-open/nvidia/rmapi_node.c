@@ -12527,7 +12527,12 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
     };
-    return nv_rs_rmapi_node_gpu_add_desc(&desc);
+    int rc = nv_rs_rmapi_node_gpu_add_desc(&desc);
+
+    /* undone by nv_rs_p2pmem_revoke_pdev() in nv_rs_rmapi_node_gpu_remove() */
+    if (rc >= 0)
+        nv_rs_p2pmem_add_pdev(pdev);
+    return rc;
 }
 
 int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,

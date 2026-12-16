@@ -997,10 +997,15 @@ static bool nv_rs_sysfs_nvidia_uvm_linked;
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status = misc_register(&nv_rs_uvm_device);
+    int status = nv_rs_p2pmem_init();
 
     if (status)
         return status;
+    status = misc_register(&nv_rs_uvm_device);
+    if (status) {
+        nv_rs_p2pmem_exit();
+        return status;
+    }
 
     /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
     if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
@@ -1051,4 +1056,6 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_rm_api_unlock();
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_uvm_drain_cpu_dma_ht();
+    /* after nv_rs_pci_driver_unregister(): every GPU's bindings are revoked */
+    nv_rs_p2pmem_exit();
 }
