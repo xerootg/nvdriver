@@ -1,6 +1,6 @@
 # VRAM as PCI P2PDMA memory (NVMe -> VRAM, CUDA-visible)
 
-Status: design, not implemented. Opt-in, default off. This is an nvidia_rs extension with no stock-580
+Status: implemented (`kernel-open/nvidia/p2pmem.c`, `src/nvidia/src/gpu/p2pmem.rs`), offline gates only; not yet run on hardware. Opt-in, default off. This is an nvidia_rs extension with no stock-580
 counterpart (like `NV_RS_UVM_EXPORT_DMABUF`); it changes no RM control or UVM behaviour.
 
 ## Goal
@@ -90,7 +90,7 @@ Usage rules:
   process raced on `p2pmem/allocate`), free whatever was returned. Then mark the run **poisoned**: keep that
   binding's dma-buf reference forever, so the frames are never handed back to CUDA, and fail the bind with
   `-EBUSY`. Never call `pci_p2pmem_publish()`.
-- **Page for FB offset x** = `virt_to_page(run->virt + (x - run->offset))`. The pages are at rest at
+- **Page for FB offset x** = `pfn_to_page(PHYS_PFN(bar1_start + x))` (the same page as `virt_to_page(run->virt + (x - run->offset))`). The pages are at rest at
   refcount 1. `vm_insert_page` raises it to 2 and munmap drops it back to 1. Unlike `p2pmem_alloc_mmap`, the
   binding does **not** `put_page` after inserting, so the refcount never reaches 0, and
   `p2pdma_page_free` never returns a page to the pool behind our back.
@@ -256,13 +256,18 @@ vram_p2pmem_nvme_test --dev /dev/nvmeXnYpZ [--dev2 /dev/nvmeAnBpC] --offset BYTE
   plus the pins. The private struct stays private.
 - `kernel-open/nvidia/uvm_node.c`: `NV_RS_UVM_P2PMEM_BIND` dispatch and its params struct.
 - `kernel-open/nvidia/rmapi_node.c`: call `nv_rs_p2pmem_revoke_pdev()` in
-  `nv_rs_rmapi_node_gpu_remove_dev` before `nv_rs_dmabuf_revoke_pdev`.
-- `src/nvidia/kernel/rmapi_node.rs`: `#[unsafe(no_mangle)] nv_rs_rmapi_dmabuf_pin_p2pmem_ok(pin:
-  *const DmabufPin) -> u32` under the RM lock. It refuses a compressible kind
-  (`memory::is_turing_compressible_kind`) and a range not covered by `bar1_mapped`.
-- `src/nvidia/Makefile`: add `rmapi_dmabuf_pin_p2pmem_ok` to the `-u` list.
-- `src/nvidia/src/rmapi/memory.rs` (or a small new core module): the pure run-coverage helper, with its
-  tests in `*_tests.rs`.
+  `nv_rs_rmapi_node_gpu_remove_dev` before `nv_rs_dmabuf_revoke_pdev`, and
+  `nv_rs_p2pmem_removal_done()` at its end; binds over a GPU are refused in between.
+- `src/nvidia/kernel/rmapi_node.rs`: `nv_rs_rmapi_dmabuf_pin_p2pmem_ok(node, pin, bar1_end) -> i32`
+  under the RM lock (`nv_rs_dmabuf_pins_p2pmem_ok()` in `rmapi_node.c` takes it). It looks the pin up
+  in the export pin table (`Table::export_pin_backing`, which keeps the PTE kind), refuses a
+  compressible kind (`memory::is_turing_compressible_kind`) and a range not covered by `bar1_mapped`.
+  `nv_rs_p2pmem_plan()` wraps the run planner for `p2pmem.c`.
+- `src/nvidia/Makefile` and `tools/vm/build_guest_test.sh`: both exports in the `-u` lists; the guest
+  build also compiles `p2pmem.c`.
+- `src/nvidia/src/gpu/p2pmem.rs`: the pure run-coverage planner (`plan`), tests in `p2pmem_tests.rs`.
+- `kernel-open/nvidia/vma_compat.h`: `nv_rs_vm_flags_set`/`_clear`, moved out of `rmapi_node.c` so
+  `p2pmem.c` shares them.
 - `tools/nv_rs_dmabuf.h`: mirror of the bind params. `tools/vram_p2pmem_nvme_test.c` (new): the test tool.
 - `docs/PARITY_AND_UNLOCKS.md`: list this as an nvidia_rs extension with no stock counterpart.
   `docs/KERNEL_COMPAT.md`: `CONFIG_PCI_P2PDMA` and the 6.2+ (`FOLL_PCI_P2PDMA`) requirement. Without

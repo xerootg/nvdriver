@@ -158,6 +158,12 @@ ifeq ($(shell grep -q 'get_file_active' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo 
 ccflags-y += -DNV_RS_HAVE_GET_FILE_ACTIVE
 endif
 
+# NV_RS_UVM_P2PMEM_BIND (p2pmem.c): anon_inode_create_getfile() for a private binding inode, and
+# FOLL_PCI_P2PDMA (6.2+) so O_DIRECT block I/O pins P2PDMA pages. CONFIG_PCI_P2PDMA is checked in C.
+ifeq ($(shell grep -qs 'anon_inode_create_getfile' $(srctree)/include/linux/anon_inodes.h && grep -qsw 'FOLL_PCI_P2PDMA' $(srctree)/include/linux/mm_types.h $(srctree)/include/linux/mm.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_P2PMEM_BIND
+endif
+
 NV_RS_FTRACE_HEADERS := $(srctree)/include/linux/ftrace.h $(srctree)/arch/$(SRCARCH)/include/asm/ftrace.h
 ifeq ($(shell grep -qs 'ftrace_regs_set_instruction_pointer' $(NV_RS_FTRACE_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_FTRACE_REGS_SET_IP

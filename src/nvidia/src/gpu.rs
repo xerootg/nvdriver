@@ -162,6 +162,7 @@ pub mod nvlink_gv100;
 pub mod nvlink_telemetry;
 pub mod nvls_multicast;
 pub mod ofa_nvjpg;
+pub mod p2pmem;
 pub mod pcie_bif;
 pub mod pf;
 pub mod pf_construct;

@@ -22,6 +22,7 @@
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
+#include "p2pmem.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
@@ -736,6 +737,35 @@ out:
     return 0;
 }
 
+/* nvidia_rs extension (not in NVIDIA's UVM ABI): bind an nvidia_rs dma-buf's VRAM as PCI P2PDMA pages
+ * (p2pmem.h, docs/VRAM_P2PMEM.md). Returns 0 or -errno; the binding fd is installed only once the reply
+ * carrying it has arrived. */
+static long nv_rs_uvm_p2pmem_bind(struct nv_rs_uvm_handle *handle, unsigned long arg)
+{
+    struct nv_rs_uvm_p2pmem_bind_params p;
+    struct nv_rs_p2pmem_pending pending = { 0 };
+    int rc;
+
+    if (!handle)
+        return -EBADFD;
+    if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
+        return -EFAULT;
+    p.fd = -1;
+    p.size = 0;
+    p.registered_bytes = 0;
+    p.added_bytes = 0;
+    rc = nv_rs_p2pmem_bind(&p, &pending);
+    if (rc < 0)
+        return rc;
+    p.fd = rc;
+    if (copy_to_user((void __user *)arg, &p, sizeof(p))) {
+        nv_rs_p2pmem_publish_fd(&pending, false);
+        return -EFAULT;
+    }
+    nv_rs_p2pmem_publish_fd(&pending, true);
+    return 0;
+}
+
 /*
  * Returns false ONLY for UVM ioctls that are strictly host VA-space metadata
  * operations and never touch RM handles, GSP-RM, GPU teardown, page tables,
@@ -789,6 +819,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         return -EBADFD;
     if (cmd == NV_RS_UVM_EXPORT_DMABUF)
         return nv_rs_uvm_export_dmabuf(handle, arg);
+    if (cmd == NV_RS_UVM_P2PMEM_BIND)
+        return nv_rs_uvm_p2pmem_bind(handle, arg);
     route = nv_rs_uvm_file_route_size(handle->state, cmd, &size);
     if (route < 0)
         return route;

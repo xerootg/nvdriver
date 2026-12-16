@@ -121,4 +121,53 @@ static inline int nv_rs_export_dmabuf(uint64_t ptr, uint64_t size, uint32_t flag
     return -1;
 }
 
+/*
+ * nvidia_rs: bind a dma-buf from nv_rs_export_dmabuf() to PCI P2PDMA pages (docs/VRAM_P2PMEM.md), so
+ * O_DIRECT reads from an NVMe drive into an mmap (MAP_SHARED) of the returned binding fd DMA straight into
+ * that VRAM. Needs CAP_SYS_ADMIN and the nvidia_rs module parameter p2pmem_max_mb > 0; every extent of the
+ * dma-buf must be 2 MiB aligned (cuMemCreate at 2 MiB granularity gives that).
+ */
+#define NV_RS_UVM_P2PMEM_BIND 0x4e520002u
+
+struct nv_rs_uvm_p2pmem_bind_params {
+    int32_t dmabuf_fd;         /* IN: an nvidia_rs dma-buf */
+    uint32_t flags;            /* IN: 0 */
+    int32_t fd;                /* OUT: binding fd (O_CLOEXEC) */
+    uint32_t reserved;         /* IN: 0 */
+    uint64_t size;             /* OUT: bytes, == dma-buf size */
+    uint64_t registered_bytes; /* OUT: P2PDMA bytes registered on this GPU after the call */
+    uint64_t added_bytes;      /* OUT: bytes newly registered by this call (0 = all reused) */
+};
+
+/* Returns the binding fd (>= 0) with *out filled, or -1 with errno set by the driver:
+ *   ENODEV      no UVM fd of this process accepted the ioctl (CUDA not initialized, or not nvidia_rs);
+ *   ENOTTY      the UVM module is the stock one (nvidia_rs_uvm_bridge): no bind there;
+ *   EOPNOTSUPP  p2pmem_max_mb=0, or the kernel has no PCI P2PDMA;  EPERM  not CAP_SYS_ADMIN;
+ *   EINVAL      not an nvidia_rs dma-buf, an extent not 2 MiB aligned, or a compressible PTE kind;
+ *   ENOSPC      the p2pmem_max_mb cap is reached;  EBUSY  another holder took part of the range. */
+static inline int nv_rs_p2pmem_bind(int dmabuf_fd, struct nv_rs_uvm_p2pmem_bind_params *out)
+{
+    static const char *const uvm_names[] = { "nvidia-uvm", "nvidia-rs-uvm", NULL };
+    int uvm[NV_RS_DMABUF_MAX_FDS];
+    int n_uvm = nv_rs_dmabuf_find_fds(uvm_names, uvm, NV_RS_DMABUF_MAX_FDS);
+    int i, last = ENODEV;
+
+    for (i = 0; i < n_uvm; i++) {
+        struct nv_rs_uvm_p2pmem_bind_params p;
+
+        memset(&p, 0, sizeof(p));
+        p.dmabuf_fd = dmabuf_fd;
+        p.fd = -1;
+        if (ioctl(uvm[i], NV_RS_UVM_P2PMEM_BIND, &p) == 0) {
+            *out = p;
+            return p.fd;
+        }
+        if (errno != EBADFD && errno != ENOTTY)
+            return -1; /* the driver's answer for this dma-buf */
+        last = errno;
+    }
+    errno = last;
+    return -1;
+}
+
 #endif

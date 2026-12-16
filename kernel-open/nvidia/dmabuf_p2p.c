@@ -797,6 +797,60 @@ out_unlock:
     return ret;
 }
 
+struct dma_buf *nv_rs_dmabuf_get_pinned(int fd, struct pci_dev **pdev,
+                                        struct nv_rs_dmabuf_extent **extents, u32 *num_extents,
+                                        struct nv_rs_dmabuf_pin **pins, u32 *num_pins)
+{
+    struct nv_rs_dmabuf_extent *ext = NULL;
+    struct nv_rs_dmabuf_pin *pin = NULL;
+    struct nv_rs_dmabuf_priv *priv;
+    struct dma_buf *dmabuf;
+    int ret = 0;
+
+    dmabuf = dma_buf_get(fd);
+    if (IS_ERR(dmabuf))
+        return dmabuf;
+    if (dmabuf->ops != &nv_rs_dmabuf_ops || !dmabuf->priv) {
+        dma_buf_put(dmabuf);
+        return ERR_PTR(-EINVAL);
+    }
+    priv = dmabuf->priv;
+    mutex_lock(&priv->lock);
+    if (priv->revoked || priv->pins_dropped) {
+        ret = -ENODEV;
+        goto out_unlock;
+    }
+    if (!priv->pins || priv->total_objects == 0 ||
+        priv->filled_objects != priv->total_objects ||
+        priv->filled_size != priv->total_size || priv->num_extents == 0) {
+        ret = -EINVAL;
+        goto out_unlock;
+    }
+    ext = kvmalloc_array(priv->num_extents, sizeof(*ext), GFP_KERNEL_ACCOUNT);
+    pin = kvmalloc_array(priv->filled_objects, sizeof(*pin), GFP_KERNEL_ACCOUNT);
+    if (!ext || !pin) {
+        ret = -ENOMEM;
+        goto out_unlock;
+    }
+    memcpy(ext, priv->extents, (size_t)priv->num_extents * sizeof(*ext));
+    memcpy(pin, priv->pins, (size_t)priv->filled_objects * sizeof(*pin));
+    *num_extents = priv->num_extents;
+    *num_pins = priv->filled_objects;
+    *pdev = priv->pdev;
+
+out_unlock:
+    mutex_unlock(&priv->lock);
+    if (ret) {
+        kvfree(ext);
+        kvfree(pin);
+        dma_buf_put(dmabuf);
+        return ERR_PTR(ret);
+    }
+    *extents = ext;
+    *pins = pin;
+    return dmabuf;
+}
+
 /* dma_buf_invalidate_mappings() returning does not mean the importers stopped (see its
  * kernel-doc): wait until the fences on the reservation object retire, then until every
  * mapping has been unmapped. Only revocable importers can attach, and they unmap in bounded

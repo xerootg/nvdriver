@@ -71,6 +71,7 @@
 #include <linux/compat.h>
 #endif
 #include "dmabuf_p2p.h"
+#include "p2pmem.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
 #include "nv_rs_wq.h"
@@ -79,6 +80,7 @@
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
+#include "vma_compat.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
 #if __has_include(<generated/compile.h>)
@@ -188,6 +190,8 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_range *ranges, u32 max_ranges,
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
+extern int nv_rs_rmapi_dmabuf_pin_p2pmem_ok(void *node, const struct nv_rs_dmabuf_pin *pin,
+                                            u64 bar1_end);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
@@ -10162,6 +10166,22 @@ void nv_rs_dmabuf_unpin_pins(const struct nv_rs_dmabuf_pin *pins, u32 num_pins)
     mutex_unlock(&nv_rs_rmapi_lock);
 }
 
+int nv_rs_dmabuf_pins_p2pmem_ok(const struct nv_rs_dmabuf_pin *pins, u32 num_pins, u64 bar1_end)
+{
+    int rc = 0;
+    u32 i;
+
+    if (!pins || !num_pins)
+        return -EINVAL;
+    nv_rs_rmapi_lock_acquire();
+    if (!nv_rs_rmapi_state)
+        rc = -ENODEV;
+    for (i = 0; rc == 0 && i < num_pins; i++)
+        rc = nv_rs_rmapi_dmabuf_pin_p2pmem_ok(nv_rs_rmapi_state, &pins[i], bar1_end);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return rc;
+}
+
 /* The growing list of BAR1 extents one export resolves to. */
 struct nv_rs_dmabuf_extents {
     struct nv_rs_dmabuf_extent *ext;
@@ -11099,28 +11119,6 @@ static const struct vm_operations_struct nv_rs_rmapi_vm_operations = {
  *
  * The context is immutable once valid and holds a use of the allocation until the file is
  * released, so nothing is locked here. */
-static inline void nv_rs_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
-{
-#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
-    vma_flags_set_word(&vma->flags, flags);
-#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_set(vma, flags);
-#else
-    vma->vm_flags |= flags;
-#endif
-}
-
-static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
-{
-#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
-    vma_flags_clear_word(&vma->flags, flags);
-#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_clear(vma, flags);
-#else
-    vma->vm_flags &= ~flags;
-#endif
-}
-
 static bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context)
 {
     return context->userd_map_refs &&
@@ -12606,6 +12604,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     struct nv_rs_gpu_owner *owner = NULL;
     struct device *dev = NULL;
     struct nv_rs_dmabuf_removal dmabuf_removal;
+    struct nv_rs_p2pmem_removal p2pmem_removal;
     u32 generation = 0;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
@@ -12618,6 +12617,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
      * it is gone. The importers are waited for without nv_rs_rmapi_lock; the pins, and those of
      * dma-bufs released meanwhile, are dropped under it. */
     if (pdev) {
+        /* First the P2PDMA bindings: they hold dma-buf references and map their frames, and
+         * must be idle before the revoke below drops the pins under those frames. */
+        nv_rs_p2pmem_revoke_pdev(pdev, &p2pmem_removal);
         nv_rs_dmabuf_revoke_pdev(pdev, &dmabuf_removal);
         nv_rs_dmabuf_flush_unpins();
     }
@@ -12713,8 +12715,10 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     }
     if (release)
         release(cookie);
-    if (pdev)
+    if (pdev) {
         nv_rs_dmabuf_removal_done(&dmabuf_removal);
+        nv_rs_p2pmem_removal_done(&p2pmem_removal);
+    }
 }
 
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)

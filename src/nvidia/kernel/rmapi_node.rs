@@ -9148,6 +9148,19 @@ pub struct DmabufPin {
     pub bytes: u64,
 }
 
+impl DmabufPin {
+    /// The pinned backing as the export pin table finds it (page size and kind are not keys).
+    fn backing(&self) -> nv_rs_core::rmapi::memory::Backing {
+        nv_rs_core::rmapi::memory::Backing::Video {
+            offset: self.offset,
+            bytes: self.bytes,
+            page: 0,
+            pte_kind: 0,
+            scatter_id: self.scatter_id,
+        }
+    }
+}
+
 /// `[vram_start, vram_start + size)` as a BAR1 offset, if BAR1 maps all of it. Only GSP-RM GPUs
 /// export: their BAR1 maps VRAM 1:1 for as long as the GPU is in the RM. A pre-GSP GPU's BAR1
 /// window belongs to the runtime engines, which clear it when they stop (suspend, AER) while an
@@ -9308,6 +9321,94 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
     }
 }
 
+/// Whether the memory behind a dma-buf pin may be bound as PCI P2PDMA pages
+/// (`NV_RS_UVM_P2PMEM_BIND`, `docs/VRAM_P2PMEM.md`): the pin is still held, its PTE kind is not
+/// compressible (the BAR1 identity PTEs are kind 0, so a peer would DMA raw compressed bytes),
+/// and BAR1 maps VRAM 1:1 up to `bar1_end`, the end of the dma-buf's highest extent as a BAR1
+/// offset. Returns `0` or a negative errno (`-EINVAL`, `-ENODEV`).
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`; `pin` is readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_pin_p2pmem_ok(
+    node: *mut Node,
+    pin: *const DmabufPin,
+    bar1_end: u64,
+) -> i32 {
+    const ENODEV: i32 = -19;
+    unsafe {
+        use nv_rs_core::rmapi::memory::{is_turing_compressible_kind, Backing};
+        if !valid(node) || pin.is_null() {
+            return EINVAL;
+        }
+        let p = &*pin;
+        let Some(Backing::Video { pte_kind, .. }) =
+            (&*node).classes.memory.export_pin_backing(p.gpu, p.backing())
+        else {
+            return EINVAL;
+        };
+        if is_turing_compressible_kind(pte_kind) {
+            return EINVAL;
+        }
+        if dmabuf_bar1_offset(p.gpu, 0, bar1_end).is_err() {
+            return ENODEV;
+        }
+        0
+    }
+}
+
+/// [`nv_rs_core::gpu::p2pmem::plan`] for `kernel-open/nvidia/p2pmem.c`: the runs a bind must
+/// register. Returns `0` with `*out_count` runs in `out` and `*out_added` bytes in all, or the
+/// plan's negative errno.
+///
+/// # Safety
+/// `runs`, `extents` are readable and `out` writable for their counts (any may be null when its
+/// count is 0); `out_count` and `out_added` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_p2pmem_plan(
+    runs: *const nv_rs_core::gpu::p2pmem::Range,
+    num_runs: u32,
+    extents: *const nv_rs_core::gpu::p2pmem::Range,
+    num_extents: u32,
+    registered: u64,
+    cap: u64,
+    out: *mut nv_rs_core::gpu::p2pmem::Range,
+    max_out: u32,
+    out_count: *mut u32,
+    out_added: *mut u64,
+) -> i32 {
+    use nv_rs_core::gpu::p2pmem::{plan, Range};
+    unsafe fn view<'a>(p: *const Range, n: u32) -> Option<&'a [Range]> {
+        match (p.is_null(), n) {
+            (_, 0) => Some(&[]),
+            (true, _) => None,
+            (false, n) => Some(unsafe { slice::from_raw_parts(p, n as usize) }),
+        }
+    }
+    unsafe {
+        if out_count.is_null() || out_added.is_null() || (out.is_null() && max_out != 0) {
+            return EINVAL;
+        }
+        let (Some(runs), Some(extents)) = (view(runs, num_runs), view(extents, num_extents))
+        else {
+            return EINVAL;
+        };
+        let out: &mut [Range] = if max_out == 0 {
+            &mut []
+        } else {
+            slice::from_raw_parts_mut(out, max_out as usize)
+        };
+        match plan(runs, extents, registered, cap, out) {
+            Ok(p) => {
+                *out_count = p.count as u32;
+                *out_added = p.added;
+                0
+            }
+            Err(e) => e.errno(),
+        }
+    }
+}
+
 /// Drops a pin [`nv_rs_rmapi_resolve_dmabuf_object`] took, releasing the frames when no memory
 /// handle or other pin holds them any more (as a freed handle's release would have).
 ///
@@ -9322,13 +9423,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
             return;
         }
         let p = &*pin;
-        let backing = Backing::Video {
-            offset: p.offset,
-            bytes: p.bytes,
-            page: 0,
-            pte_kind: 0,
-            scatter_id: p.scatter_id,
-        };
+        let backing = p.backing();
         let gpu = p.gpu;
         let node = &mut *node;
         node.classes.memory.unpin_export(gpu, backing);

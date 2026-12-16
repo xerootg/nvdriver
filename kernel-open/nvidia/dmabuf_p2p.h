@@ -128,6 +128,21 @@ void nv_rs_dmabuf_flush_unpins(void);
 void nv_rs_dmabuf_unpin_pins_locked(const struct nv_rs_dmabuf_pin *pins, u32 num_pins);
 void nv_rs_dmabuf_unpin_pins(const struct nv_rs_dmabuf_pin *pins, u32 num_pins);
 
+/* For NV_RS_UVM_P2PMEM_BIND (p2pmem.c): take a reference on the nvidia_rs dma-buf `fd` and copy
+ * out its BAR1 extents (in dma-buf offset order) and its pins. Refuses a dma-buf that is not
+ * nvidia_rs's, the raw BAR1 export (no pins) or one not fully filled (-EINVAL), and a revoked one
+ * (-ENODEV). On success *pdev is the GPU (valid while the reference is held); the caller frees
+ * *extents and *pins with kvfree() and drops the reference with dma_buf_put(). The pins stay
+ * held by the dma-buf for as long as the reference is. */
+struct dma_buf *nv_rs_dmabuf_get_pinned(int fd, struct pci_dev **pdev,
+                                        struct nv_rs_dmabuf_extent **extents, u32 *num_extents,
+                                        struct nv_rs_dmabuf_pin **pins, u32 *num_pins);
+
+/* Whether every pin may back P2PDMA pages (rmapi_node.c, under nv_rs_rmapi_lock it takes): still
+ * pinned, no compressible PTE kind, and BAR1 maps VRAM 1:1 up to `bar1_end` (a BAR1 offset).
+ * Returns 0 or -EINVAL / -ENODEV. */
+int nv_rs_dmabuf_pins_p2pmem_ok(const struct nv_rs_dmabuf_pin *pins, u32 num_pins, u64 bar1_end);
+
 /* GPUDirect RDMA P2P page-table helpers over GPU BAR1 physical bus addresses. */
 int nv_rs_p2p_get_pages(struct pci_dev *pdev,
                         u64 bar1_offset,

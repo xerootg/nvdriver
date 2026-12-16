@@ -3581,14 +3581,14 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Releases one export-slot pin for `(gpu, backing)`.
-    pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
-        let Some((k0, k1)) = backing_index_key(gpu, backing) else {
-            return;
-        };
+    /// The slot of an export pin [`Self::pin_export`] took on `backing` (any pin of the same
+    /// resource), with its index key.
+    fn find_export_pin(&self, gpu: u32, backing: Backing) -> Option<(usize, u32, u32)> {
+        let (k0, k1) = backing_index_key(gpu, backing)?;
         if self.export_pins_live == 0 {
-            return;
+            return None;
         }
-        let found_idx = if self.export_pin_index.is_active() {
+        let idx = if self.export_pin_index.is_active() {
             self.export_pin_index.find(k0, k1, |idx| {
                 self.export_pins[idx]
                     .is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing))
@@ -3597,8 +3597,19 @@ impl<A: RmAlloc> Table<A> {
             self.export_pins
                 .iter()
                 .position(|s| s.is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing)))
-        };
-        if let Some(idx) = found_idx {
+        }?;
+        Some((idx, k0, k1))
+    }
+
+    /// The backing as [`Self::pin_export`] recorded it (with its PTE kind), while an export pin
+    /// on the same resource is held.
+    pub fn export_pin_backing(&self, gpu: u32, backing: Backing) -> Option<Backing> {
+        let (idx, _, _) = self.find_export_pin(gpu, backing)?;
+        self.export_pins[idx].map(|(_, b)| b)
+    }
+
+    pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
+        if let Some((idx, k0, k1)) = self.find_export_pin(gpu, backing) {
             if let Some((pin_gpu, pin_backing)) = self.export_pins.clear_slot(idx) {
                 self.export_pin_index.remove(k0, k1, idx);
                 self.export_pins_live = self.export_pins_live.saturating_sub(1);

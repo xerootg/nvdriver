@@ -14,7 +14,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 | Symbol | Boundary | Site |
 |---|---|---|
-| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `rmapi_node.c` ×4, `uvm_node.c` ×1, `nvidia_rs_drm.c` ×2 |
+| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `vma_compat.h` (`nv_rs_vm_flags_set`/`_clear`, used by `rmapi_node.c` and `p2pmem.c`), `uvm_node.c` ×1, `nvidia_rs_drm.c` ×2 |
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | `#ifndef PCI_IRQ_INTX` (6.10 & RHEL 9.8) | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
 | `MODULE_IMPORT_NS` (`DMA_BUF` / `"DMA_BUF"`) | **5.16** / `RHEL_RELEASE_CODE` (ident), **6.13** (string) | `dmabuf_p2p.c`, `nvidia_rs_drm.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** | `nano_timer_adapter.c` |
@@ -47,6 +47,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `dma_resv_wait_timeout(obj, bool wait_all, …)` → `(obj, enum dma_resv_usage, …)` | `enum dma_resv_usage` in `dma-resv.h` (**5.19**) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMA_RESV_USAGE` from `kernel-open/compat_probes.mk`) |
 | `ftrace_regs_set_instruction_pointer` / `ftrace_regs_has_args` | declarations in `linux/ftrace.h` / `asm/ftrace.h` (**6.2** upstream for both, with `ftrace_regs_set_instruction_pointer` on x86-64); `NV_RS_HAVE_FTRACE_REGS_SET_IP` and `NV_RS_HAVE_FTRACE_REGS_HAS_ARGS` header probes together with kernel configuration (`CONFIG_PCI_IOV`, `CONFIG_DYNAMIC_FTRACE_WITH_REGS`, `CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS`, `CONFIG_X86_64`) determine support on upstream and backported kernels | `nvidia/sriov_reveal.c` (via `kernel-open/compat_probes.mk`) |
 | `system_wq` / `system_unbound_wq` → `system_percpu_wq` / `system_dfl_wq` | declarations in `linux/workqueue.h` (**6.19+ / 7.x**, where direct uses of the old symbols warn at runtime) | `nvidia/nv_rs_wq.h` (`NV_RS_SYSTEM_PERCPU_WQ` / `NV_RS_SYSTEM_DFL_WQ` via `NV_RS_HAVE_SYSTEM_PERCPU_WQ` / `NV_RS_HAVE_SYSTEM_DFL_WQ` from `kernel-open/compat_probes.mk`), used by `rmapi_node.c`, `uvm_node.c`, `acpi_power_adapter.c` |
+| `NV_RS_UVM_P2PMEM_BIND` needs `CONFIG_PCI_P2PDMA`, `FOLL_PCI_P2PDMA` (**6.2**: GUP and `O_DIRECT` block I/O take P2PDMA pages) and `anon_inode_create_getfile()` (a private inode per binding); without them the bind returns `-EOPNOTSUPP` and GPU removal skips the P2PDMA revoke | `FOLL_PCI_P2PDMA` in `mm_types.h`/`mm.h` and `anon_inode_create_getfile` in `anon_inodes.h`; `CONFIG_PCI_P2PDMA` via `IS_ENABLED` | `nvidia/p2pmem.c` (via `NV_RS_HAVE_P2PMEM_BIND` from `kernel-open/compat_probes.mk`) |
 | `mm->mmap` / `vma->vm_next` → `VMA_ITERATOR` / `for_each_vma` | **6.1** (`maple_tree` VMA iterator) | `nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version`) |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.

@@ -560,6 +560,33 @@ fn export_pin_defers_the_scrub_until_unpin() {
     assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
 }
 
+/// The pin records the backing as exported, PTE kind included; a lookup by the dma-buf's pin
+/// (no page size, no kind) finds it until the unpin.
+#[test]
+fn export_pin_backing_keeps_the_pte_kind() {
+    let (mut table, _engine) = armed();
+    let compressed = memory::Backing::Video {
+        offset: 0,
+        bytes: PAGE_64K,
+        page: PAGE_64K,
+        pte_kind: 0x09,
+        scatter_id: 0,
+    };
+    let by_pin = memory::Backing::Video {
+        offset: 0,
+        bytes: PAGE_64K,
+        page: 0,
+        pte_kind: 0,
+        scatter_id: 0,
+    };
+    assert_eq!(table.export_pin_backing(7, by_pin), None);
+    assert!(table.pin_export(7, compressed));
+    assert_eq!(table.export_pin_backing(7, by_pin), Some(compressed));
+    assert_eq!(table.export_pin_backing(8, by_pin), None);
+    table.unpin_export(7, by_pin);
+    assert_eq!(table.export_pin_backing(7, by_pin), None);
+}
+
 /// A later free drops a span whose seq has already completed.
 #[test]
 fn free_drops_a_finished_span() {

@@ -279,6 +279,7 @@ Key module parameters:
   Set `driver_version=<ver>` to pin the fallback. The separate `strict_version_check=1` option restores strict stock version matching.
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
+- `p2pmem_max_mb=0` *(default = off, opt-in)*: Most VRAM per GPU, in MiB (2 MiB multiple), that `NV_RS_UVM_P2PMEM_BIND` may register as PCI P2PDMA pages, so NVMe `O_DIRECT` reads land straight in a CUDA allocation's VRAM (Linux 6.2+ with `CONFIG_PCI_P2PDMA`, GSP-RM GPUs whose BAR1 maps all VRAM; root only). Registered ranges cost about 16 MiB of host RAM per GiB and stay until the GPU unbinds. See [VRAM_P2PMEM.md](docs/VRAM_P2PMEM.md) and `tools/vram_p2pmem_nvme_test.c`.
 - `system_memory_pool_retain_mb=0` *(default)*: Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
 
 ### Bare-Metal Setup (GV100 / Pre-GSP)

@@ -141,6 +141,15 @@ Verified live on the same physical **RTX 4060 (`AD107`, `10de:2882`, 115 W board
 
 ---
 
+## nvidia_rs Extensions With No Stock Counterpart
+
+These interfaces exist only in `nvidia_rs`. They add an ioctl on the process's `/dev/nvidia-uvm` fd and change no RM control or UVM ABI behaviour; with `nvidia_rs_uvm_bridge` they are absent (`ENOTTY`).
+
+| Extension | What it does | Status |
+|---|---|---|
+| `NV_RS_UVM_EXPORT_DMABUF` (`0x4e520001`) | Exports the VRAM behind a CUDA device pointer as a pinned dma-buf, bypassing `libcuda`'s `DMA_BUF_SUPPORTED=0` gate (`tools/nv_rs_dmabuf.h`, `tools/cuda_dmabuf_uvm_export_test.c`). | In use. |
+| `NV_RS_UVM_P2PMEM_BIND` (`0x4e520002`) | Binds such a dma-buf to PCI P2PDMA pages over BAR1 (VRAM 1:1), so `O_DIRECT` reads from an NVMe drive into an mmap of the binding fd land in the CUDA allocation. Opt-in: `p2pmem_max_mb` (default `0` = off). Design and lifetime rules: [VRAM_P2PMEM.md](VRAM_P2PMEM.md). | Offline gates only (unit tests for the run planner and the PTE-kind check); not yet run on silicon. Hardware test: `tools/vram_p2pmem_nvme_test.c`. |
+
 ## NVIDIA Artificial Restrictions Exposed & Unlocked
 
 Static reverse engineering of NVIDIA's closed-source **580.178.04** kernel binary (`nv-kernel.o_binary`, SHA-256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) revealed an extensive set of **software-enforced product-tier, architecture-generation, and virtualization restrictions** that intentionally cripple consumer, workstation, and older GPUs independently of hardware capability.
