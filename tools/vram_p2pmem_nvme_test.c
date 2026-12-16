@@ -9,22 +9,27 @@
  *   3. alias: every PFN of the mapping lies in the GPU's BAR1; a per-4 KiB tag written with cuMemcpyHtoD reads
  *      back through the mapping (alias and page order)
  *   4. canary: cuMemsetD32 0xDEADBEEF over the buffer
- *   5. baselines: drop the page cache for the range; sectors read, swiotlb use, kernel log position
+ *   5. baselines: drop the page cache for the range; sectors read, kernel log position; reset the swiotlb
+ *      high-water mark (a bounce slot is freed before pread returns, so only the high-water mark shows it)
  *   6. timed O_DIRECT pread into the mapping with --qd threads (split across --dev/--dev2)
  *   7. post-checks: sectors read grew by at least the bytes read (the NVMe did the reads), no page of the range
- *      is in the page cache (no buffered path), no swiotlb bounce, no IOMMU fault / AER / p2pdma line
+ *      is in the page cache (no buffered path), the swiotlb high-water mark did not move (no bounce), every
+ *      PAT memtype entry over BAR1 is write-combining, no IOMMU fault / AER / DMAR / p2pdma / PAT line
  *   8. verify: a PTX FNV-1a kernel over the CUDA allocation, a full cuMemcpyDtoH and an untimed CPU O_DIRECT
  *      read must agree, and no canary word may survive where the disk has none
- *   9. bounce baseline: O_DIRECT into pinned host memory + cuMemcpyHtoD, timed
- *  10. lifetime: free the CUDA allocation while the binding is mapped; the data must still read back; a new
- *      allocation of the same size binds again (added_bytes == 0 when it lands on the same frames)
+ *   9. bounce baseline: O_DIRECT into pinned host memory + cuMemcpyHtoD, timed; a warning when the P2P read
+ *      is under half the bounce figure
+ *  10. lifetime: free the CUDA allocation while the binding is mapped, fill as much freed VRAM as possible
+ *      with a pattern, then every 4 KiB page of the binding must still hold the disk data (the pin holds).
+ *      Then a fresh allocation is bound again, for information only (the p2pmem_max_mb cap is cumulative
+ *      over the module's lifetime, so it may be refused with ENOSPC)
  *
  * Read-only on the block devices. Needs root (CAP_SYS_ADMIN, /proc/self/pagemap PFNs, /dev/kmsg).
  * Exit: 0 pass, 1 verify fail, 2 setup refused, 3 fallback / no P2P, 124 watchdog.
  *
  * Build: gcc -O2 -Wall -Wextra -pthread -o target/vram_p2pmem_nvme_test tools/vram_p2pmem_nvme_test.c -ldl
  * Run:   vram_p2pmem_nvme_test --dev /dev/nvmeXnYpZ [--dev2 /dev/nvmeAnBpC] --offset BYTES --mib N
- *                              [--qd 8] [--chunk-kib 1024] [libcuda path]
+ *                              [--qd 8] [--chunk-kib 1024] [--no-swiotlb-check] [libcuda path]
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -55,6 +60,9 @@
 #define GRANULE (2ull << 20)
 #define TAG_MAGIC 0x5a17c0de00000000ull
 #define CANARY 0xDEADBEEFu
+#define FILLER 0x5EED5EEDu
+#define SWIOTLB_DIR "/sys/kernel/debug/swiotlb"
+#define PAT_LIST "/sys/kernel/debug/x86/pat_memtype_list"
 #define FNV_WORDS_PER_BLOCK 32768ull /* 256 KiB per block */
 
 typedef int CUresult;
@@ -86,6 +94,7 @@ static CUresult (*p_cuMemFreeHost)(void *);
 static CUresult (*p_cuMemcpyHtoD_v2)(CUdeviceptr, const void *, size_t);
 static CUresult (*p_cuMemcpyDtoH_v2)(void *, CUdeviceptr, size_t);
 static CUresult (*p_cuMemsetD32_v2)(CUdeviceptr, unsigned, size_t);
+static CUresult (*p_cuMemGetInfo_v2)(size_t *, size_t *);
 static CUresult (*p_cuMemGetAllocationGranularity)(size_t *, const CUmemAllocationProp *, int);
 static CUresult (*p_cuMemCreate)(uint64_t *, size_t, const CUmemAllocationProp *, unsigned long long);
 static CUresult (*p_cuMemAddressReserve)(CUdeviceptr *, size_t, size_t, CUdeviceptr, unsigned long long);
@@ -319,6 +328,103 @@ static long long dev_resident_pages(const struct dev *d, unsigned long long off,
     return (long long)n;
 }
 
+/* ---- swiotlb ---- */
+
+/* Bounce detection through the default pool's high-water mark: io_tlb_used alone cannot show a bounce,
+ * whose slot is freed on dma_unmap before pread returns. */
+struct swiotlb_probe {
+    int state;          /* SWIOTLB_* */
+    long long hiwater0; /* the mark after the reset (or as found) */
+};
+#define SWIOTLB_UNVERIFIED 0 /* debugfs unreadable */
+#define SWIOTLB_NO_POOL 1    /* io_tlb_nslabs 0: nothing can bounce */
+#define SWIOTLB_RESET 2      /* the mark was reset to 0: any allocation raises it */
+#define SWIOTLB_PEAK 3       /* reset refused: only a new peak shows */
+
+static void swiotlb_arm(struct swiotlb_probe *p)
+{
+    long long nslabs = read_ll(SWIOTLB_DIR "/io_tlb_nslabs");
+    FILE *f;
+
+    p->state = SWIOTLB_UNVERIFIED;
+    p->hiwater0 = -1;
+    if (nslabs == 0) {
+        p->state = SWIOTLB_NO_POOL;
+        return;
+    }
+    if (nslabs < 0)
+        return;
+    f = fopen(SWIOTLB_DIR "/io_tlb_used_hiwater", "w");
+    if (f) {
+        int ok = fputs("0", f) >= 0;
+
+        ok &= fclose(f) == 0;
+        p->state = ok ? SWIOTLB_RESET : SWIOTLB_PEAK;
+    } else {
+        p->state = SWIOTLB_PEAK;
+    }
+    p->hiwater0 = read_ll(SWIOTLB_DIR "/io_tlb_used_hiwater");
+    if (p->hiwater0 < 0)
+        p->state = SWIOTLB_UNVERIFIED;
+}
+
+/* 1: a swiotlb slot was allocated since swiotlb_arm(); 0: none; -1: unverified. Prints the evidence. */
+static int swiotlb_bounced(const struct swiotlb_probe *p)
+{
+    long long now;
+
+    switch (p->state) {
+    case SWIOTLB_NO_POOL:
+        printf("swiotlb: no pool (io_tlb_nslabs 0): nothing can bounce\n");
+        return 0;
+    case SWIOTLB_UNVERIFIED:
+        printf("swiotlb: unverified (%s unreadable)\n", SWIOTLB_DIR);
+        return -1;
+    default:
+        break;
+    }
+    now = read_ll(SWIOTLB_DIR "/io_tlb_used_hiwater");
+    if (now < 0) {
+        printf("swiotlb: unverified (io_tlb_used_hiwater unreadable after the read)\n");
+        return -1;
+    }
+    printf("swiotlb io_tlb_used_hiwater: %lld -> %lld (%s)\n", p->hiwater0, now,
+           p->state == SWIOTLB_RESET ? "reset before the read: any slot raises it"
+                                     : "not resettable: only a new peak shows");
+    return now > p->hiwater0;
+}
+
+/* ---- PAT ---- */
+
+/* Every PAT memtype entry overlapping [lo, hi) is write-combining: 1 yes, 0 no (printed), -1 unreadable. */
+static int pat_bar1_all_wc(unsigned long long lo, unsigned long long hi)
+{
+    FILE *f = fopen(PAT_LIST, "r");
+    char line[256];
+    int ok = 1, seen = 0;
+
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long start, end;
+        char type[64];
+
+        if (sscanf(line, "PAT: [mem 0x%llx-0x%llx] %63s", &start, &end, type) != 3)
+            continue;
+        if (end <= lo || start >= hi)
+            continue;
+        seen++;
+        if (strcmp(type, "write-combining") != 0) {
+            printf("FAIL: PAT entry over BAR1 is not write-combining: %s", line);
+            ok = 0;
+        }
+    }
+    fclose(f);
+    printf("pat: %d memtype entr%s over BAR1, %s\n", seen, seen == 1 ? "y" : "ies",
+           ok ? "all write-combining" : "NOT all write-combining");
+    return ok;
+}
+
 /* ---- kernel log ---- */
 
 static const char *const kmsg_patterns[] = { "IO_PAGE_FAULT", "AER", "p2pdma", "DMAR", "conflicting memory types", NULL };
@@ -492,7 +598,7 @@ static int bar1_range(const char *bdf, unsigned long long *lo, unsigned long lon
 static void usage(void)
 {
     printf("usage: vram_p2pmem_nvme_test --dev /dev/nvmeXnYpZ [--dev2 /dev/nvmeAnBpC] --offset BYTES --mib N\n"
-           "                             [--qd 8] [--chunk-kib 1024] [libcuda path]\n");
+           "                             [--qd 8] [--chunk-kib 1024] [--no-swiotlb-check] [libcuda path]\n");
 }
 
 struct vram {
@@ -526,20 +632,22 @@ static int vram_free(struct vram *v)
     return 0;
 }
 
-/* dma-buf export + bind of `v`; returns the binding fd or -1 (printed). */
-static int export_and_bind(const struct vram *v, int *dmabuf_fd, struct nv_rs_uvm_p2pmem_bind_params *bp)
+/* dma-buf export + bind of `v`; returns the binding fd, or -1 with *err set (an export failure is printed). */
+static int export_and_bind(const struct vram *v, int *dmabuf_fd, struct nv_rs_uvm_p2pmem_bind_params *bp,
+                           int *err)
 {
     uint32_t st = 0;
     int bfd;
 
     *dmabuf_fd = nv_rs_export_dmabuf(v->va, v->size, 0, &st);
     if (*dmabuf_fd < 0) {
-        printf("SETUP: NV_RS_UVM_EXPORT_DMABUF: %s (NV_STATUS 0x%x)\n", strerror(errno), st);
+        *err = errno;
+        printf("NV_RS_UVM_EXPORT_DMABUF: %s (NV_STATUS 0x%x)\n", strerror(*err), st);
         return -1;
     }
     bfd = nv_rs_p2pmem_bind(*dmabuf_fd, bp);
     if (bfd < 0) {
-        printf("SETUP: NV_RS_UVM_P2PMEM_BIND: %s\n", strerror(errno));
+        *err = errno;
         close(*dmabuf_fd);
         *dmabuf_fd = -1;
         return -1;
@@ -553,13 +661,15 @@ int main(int argc, char **argv)
 {
     const char *dev1 = NULL, *dev2 = NULL, *libpath = "libcuda.so.1";
     unsigned long long dev_off = ULLONG_MAX, mib = 0, chunk_kib = 1024, bytes, i;
-    int qd = 8, ndev, a, rc, exit_code = 0, verify_fail = 0, fallback = 0;
+    int qd = 8, ndev, a, rc, exit_code = 0, verify_fail = 0, fallback = 0, no_swiotlb_check = 0, berr = 0;
+    int swiotlb_result, pat_result;
+    struct swiotlb_probe swiotlb;
     struct dev devs[2];
     struct vram v, v2;
     struct nv_rs_uvm_p2pmem_bind_params bp, bp2;
     struct reader r;
     char bdf[32], path[PATH_MAX];
-    long long cap_mb, swiotlb_before, swiotlb_after, resident;
+    long long cap_mb, resident;
     unsigned long long bar_lo, bar_hi, pfn0 = 0;
     int dmabuf_fd, bind_fd, dmabuf2 = -1, bind2 = -1, kmsg, kmsg_hits;
     uint8_t *map, *cpu, *host;
@@ -588,6 +698,8 @@ int main(int argc, char **argv)
             qd = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--chunk-kib") && a + 1 < argc)
             chunk_kib = strtoull(argv[++a], NULL, 0);
+        else if (!strcmp(argv[a], "--no-swiotlb-check"))
+            no_swiotlb_check = 1;
         else if (argv[a][0] != '-')
             libpath = argv[a];
         else {
@@ -618,6 +730,16 @@ int main(int argc, char **argv)
         printf("SETUP: --mib %llu exceeds p2pmem_max_mb %lld\n", mib, cap_mb);
         return EXIT_SETUP;
     }
+    /* registered runs stay until the driver unbinds: earlier runs (of this tool or others) use up the cap */
+    if ((unsigned long long)cap_mb < 2 * mib)
+        printf("note: p2pmem_max_mb %lld < 2 x --mib: the step-10 rebind will likely be skipped (ENOSPC)\n",
+               cap_mb);
+    if (read_ll(SWIOTLB_DIR "/io_tlb_nslabs") < 0 && !no_swiotlb_check) {
+        printf("SETUP: %s is unreadable, so a swiotlb bounce could not be ruled out; mount debugfs, or pass "
+               "--no-swiotlb-check to run with the p2p line marked unverified\n",
+               SWIOTLB_DIR);
+        return EXIT_SETUP;
+    }
     ndev = dev2 ? 2 : 1;
     if (dev_open(&devs[0], dev1) || (dev2 && dev_open(&devs[1], dev2)))
         return EXIT_SETUP;
@@ -645,7 +767,7 @@ int main(int argc, char **argv)
     LOAD(lib, cuInit); LOAD(lib, cuDeviceGet); LOAD(lib, cuDeviceGetPCIBusId); LOAD(lib, cuCtxCreate_v2);
     LOAD(lib, cuCtxSynchronize); LOAD(lib, cuCtxDestroy_v2); LOAD(lib, cuMemAlloc_v2); LOAD(lib, cuMemFree_v2);
     LOAD(lib, cuMemHostAlloc); LOAD(lib, cuMemFreeHost); LOAD(lib, cuMemcpyHtoD_v2); LOAD(lib, cuMemcpyDtoH_v2);
-    LOAD(lib, cuMemsetD32_v2); LOAD(lib, cuMemGetAllocationGranularity); LOAD(lib, cuMemCreate);
+    LOAD(lib, cuMemsetD32_v2); LOAD(lib, cuMemGetInfo_v2); LOAD(lib, cuMemGetAllocationGranularity); LOAD(lib, cuMemCreate);
     LOAD(lib, cuMemAddressReserve); LOAD(lib, cuMemMap); LOAD(lib, cuMemSetAccess); LOAD(lib, cuMemUnmap);
     LOAD(lib, cuMemRelease); LOAD(lib, cuMemAddressFree); LOAD(lib, cuModuleLoadData);
     LOAD(lib, cuModuleGetFunction); LOAD(lib, cuModuleUnload); LOAD(lib, cuLaunchKernel);
@@ -677,9 +799,14 @@ int main(int argc, char **argv)
     if ((rc = vram_alloc(&v, cudev, bytes)))
         return rc;
     printf("cuMemCreate: va 0x%llx size 0x%zx\n", (unsigned long long)v.va, v.size);
-    bind_fd = export_and_bind(&v, &dmabuf_fd, &bp);
-    if (bind_fd < 0)
+    bind_fd = export_and_bind(&v, &dmabuf_fd, &bp, &berr);
+    if (bind_fd < 0) {
+        printf("SETUP: NV_RS_UVM_P2PMEM_BIND: %s%s\n", strerror(berr),
+               berr == ENOSPC ? " (p2pmem_max_mb is cumulative over the module's lifetime: earlier binds' runs "
+                                "count; raise it or reload the driver)"
+                              : "");
         return EXIT_SETUP;
+    }
     map = mmap(NULL, v.size, PROT_READ | PROT_WRITE, MAP_SHARED, bind_fd, 0);
     if (map == MAP_FAILED) {
         printf("SETUP: mmap binding: %s\n", strerror(errno));
@@ -730,8 +857,8 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < bytes / (chunk_kib << 10); i++)
         devs[i % (unsigned long long)ndev].expect_bytes += chunk_kib << 10;
-    swiotlb_before = read_ll("/sys/kernel/debug/swiotlb/io_tlb_used");
     kmsg = kmsg_open_at_end();
+    swiotlb_arm(&swiotlb);
 
     /* 6. timed P2P read */
     memset(&r, 0, sizeof(r));
@@ -752,7 +879,7 @@ int main(int argc, char **argv)
     }
 
     /* 7. post-checks */
-    swiotlb_after = read_ll("/sys/kernel/debug/swiotlb/io_tlb_used");
+    swiotlb_result = swiotlb_bounced(&swiotlb);
     for (a = 0; a < ndev; a++) {
         long long delta = dev_sectors_read(&devs[a]) - devs[a].sectors_before;
         long long want = (long long)(devs[a].expect_bytes / 512);
@@ -769,14 +896,14 @@ int main(int argc, char **argv)
             fallback = 1;
         }
     }
-    if (swiotlb_before >= 0 && swiotlb_after >= 0)
-        printf("swiotlb io_tlb_used: %lld -> %lld\n", swiotlb_before, swiotlb_after);
-    else
-        printf("swiotlb io_tlb_used: n/a (debugfs not mounted)\n");
-    if (swiotlb_before >= 0 && swiotlb_after > swiotlb_before) {
-        printf("FAIL: swiotlb use grew during the read: possible bounce\n");
+    if (swiotlb_result > 0) {
+        printf("FAIL: a swiotlb slot was allocated during the read: possible bounce\n");
         fallback = 1;
     }
+    pat_result = pat_bar1_all_wc(bar_lo, bar_hi);
+    if (pat_result < 0)
+        printf("pat: unverified (%s unreadable)\n", PAT_LIST);
+    verify_fail |= pat_result == 0;
     kmsg_hits = kmsg_new_matches(kmsg);
     if (kmsg_hits) {
         printf("FAIL: %d new IOMMU/AER/p2pdma/PAT kernel log line(s)\n", kmsg_hits);
@@ -845,29 +972,58 @@ int main(int argc, char **argv)
     CK(p_cuCtxSynchronize(), EXIT_VERIFY);
     t_bounce = now_s() - t0;
 
-    /* 10. lifetime: the binding keeps the VRAM after the CUDA free */
+    /* 10. lifetime: the binding keeps the VRAM after the CUDA free, even when CUDA reuses freed VRAM */
     if ((rc = vram_free(&v)))
         return rc;
+    CK(p_cuCtxSynchronize(), EXIT_VERIFY);
     {
-        unsigned long long step = bytes / 64, bad = 0;
+        size_t free_b = 0, total_b = 0, want;
+        unsigned long long bad = 0, filler_hits = 0;
+        struct vram f = { 0 };
+        int filled = 0;
 
-        for (i = 0; i < bytes; i += step)
-            bad += *(volatile uint64_t *)(map + i) != *(uint64_t *)(cpu + i);
-        printf("lifetime: after cuMemRelease the binding %s\n", bad ? "LOST the data" : "still reads the data");
+        CK(p_cuMemGetInfo_v2(&free_b, &total_b), EXIT_SETUP);
+        /* had the pin failed, the freed frames are back with the allocator: take as many as possible */
+        want = free_b > (256u << 20) ? free_b - (256u << 20) : 0; /* headroom for the context */
+        if (want > 2 * v.size)
+            want = 2 * v.size;
+        want &= ~(size_t)(GRANULE - 1);
+        if (want >= v.size) {
+            if ((rc = vram_alloc(&f, cudev, want)))
+                return rc;
+            CK(p_cuMemsetD32_v2(f.va, FILLER, f.size / 4), EXIT_VERIFY);
+            CK(p_cuCtxSynchronize(), EXIT_VERIFY);
+            filled = 1;
+            printf("lifetime: filled 0x%zx bytes of fresh VRAM with 0x%08x\n", f.size, FILLER);
+        } else {
+            printf("lifetime: only 0x%zx bytes of VRAM free, no filler: a failed pin may go unseen\n", free_b);
+        }
+        for (i = 0; i < bytes / 4096; i++) {
+            uint64_t got = *(volatile uint64_t *)(map + i * 4096), disk = *(const uint64_t *)(cpu + i * 4096);
+
+            bad += got != disk;
+            filler_hits += got == ((uint64_t)FILLER << 32 | FILLER) && disk != got;
+        }
+        printf("lifetime: after cuMemRelease %llu of %llu pages differ from the disk (%llu hold the filler)%s\n",
+               bad, bytes / 4096, filler_hits, bad ? ": the pin did NOT hold" : "");
         verify_fail |= bad != 0;
+        if (filled && (rc = vram_free(&f)))
+            return rc;
     }
     munmap(map, v.size);
     close(bind_fd);
     close(dmabuf_fd);
+    /* information only: the earlier binding's release and unpin are asynchronous, so this usually lands
+     * on other frames and needs new runs, which the cumulative cap may refuse */
     if ((rc = vram_alloc(&v2, cudev, bytes)))
         return rc;
-    bind2 = export_and_bind(&v2, &dmabuf2, &bp2);
+    bind2 = export_and_bind(&v2, &dmabuf2, &bp2, &berr);
     if (bind2 < 0) {
-        printf("FAIL: rebind of a fresh allocation\n");
-        verify_fail = 1;
+        printf("rebind: SKIP (%s%s)\n", strerror(berr),
+               berr == ENOSPC ? ": p2pmem_max_mb is used up by registered runs" : "");
     } else {
-        printf("rebind: %s\n", bp2.added_bytes == 0 ? "reused the registered runs (added 0)"
-                                                    : "landed on other frames: registered new runs");
+        printf("rebind: bound again (added 0x%llx bytes, registered 0x%llx)\n",
+               (unsigned long long)bp2.added_bytes, (unsigned long long)bp2.registered_bytes);
         close(bind2);
         close(dmabuf2);
     }
@@ -878,9 +1034,13 @@ int main(int argc, char **argv)
            chunk_kib, ndev);
     printf("bounce_read: %.2f GB/s (O_DIRECT into pinned host memory + cuMemcpyHtoD)\n",
            (double)bytes / t_bounce / 1e9);
-    printf("p2p: %s\n", fallback ? "NO (a fallback path was detected, see FAIL lines)"
-                                 : "yes (O_DIRECT into the binding succeeded, the NVMe read the sectors, no page cache, "
-                                   "no swiotlb bounce)");
+    if (t_p2p > 2 * t_bounce)
+        printf("WARN: p2p_read is under half of bounce_read: a CPU copy, a slow link or a shallow queue (--qd)\n");
+    if (fallback)
+        printf("p2p: NO (a fallback path was detected, see FAIL lines)\n");
+    else
+        printf("p2p: yes (O_DIRECT into the binding succeeded, the NVMe read the sectors, no page cache, %s)\n",
+               swiotlb_result < 0 ? "swiotlb bounce UNVERIFIED" : "no swiotlb bounce");
     p_cuMemFreeHost(pinned);
     p_cuMemFree_v2(d_sums);
     p_cuModuleUnload(mod);
